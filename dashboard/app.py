@@ -114,6 +114,18 @@ def section(title: str, hint: str = "", first: bool = False) -> str:
 
 
 # ---------------------------------------------------------- sidebar: test a failure
+@st.fragment(run_every="2s")
+def active_failures() -> None:
+    # Refreshes on its own, so it changes the moment a failure starts or ends.
+    st.caption("Active failures")
+    faults = data.active_faults()
+    if faults:
+        for f in faults:
+            st.caption(f"• {names.plain(f)}")
+    else:
+        st.caption("None. Everything is running normally.")
+
+
 with st.sidebar:
     st.markdown(f"<div class='side-brand'><img src='{data_url(ICON)}' alt=''/><div class='nm'>Agent<span>Medic</span>"
                 "</div></div>" if ICON else "", unsafe_allow_html=True)
@@ -134,13 +146,7 @@ with st.sidebar:
         reset_all()
         st.toast("Everything is back to normal.")
     st.divider()
-    st.caption("Active failures")
-    faults = data.active_faults()
-    if faults:
-        for f in faults:
-            st.caption(f"• {names.plain(f)}")
-    else:
-        st.caption("None. Everything is running normally.")
+    active_failures()
 
 
 # ---------------------------------------------------------- header
@@ -219,7 +225,11 @@ status_banner()
 
 
 # ---------------------------------------------------------- getting started (until the first incident)
-if not data.incidents(1):
+@st.fragment(run_every="2s")
+def getting_started() -> None:
+    # Refreshes on its own, so the steps go away as soon as the first incident opens.
+    if data.incidents(1):
+        return
     steps = [("Choose a failure", "In the sidebar, pick a problem to cause on purpose."),
              ("Click Start", "The doctor notices it, finds the cause and starts fixing it by itself."),
              ("Approve if asked", "Risky fixes wait for you. A yellow box with <b>Approve</b> appears at the top."),
@@ -227,6 +237,9 @@ if not data.incidents(1):
     st.markdown("<div class='guide'>" + "".join(
         f"<div class='g'><div class='n'>{i}</div><div><div class='gt'>{title}</div><div class='gd'>{text}</div>"
         "</div></div>" for i, (title, text) in enumerate(steps, 1)) + "</div>", unsafe_allow_html=True)
+
+
+getting_started()
 
 
 # ---------------------------------------------------------- live office + doctor panel
