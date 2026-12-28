@@ -1,12 +1,16 @@
 # DETECT: cheap, deterministic rules that turn a Snapshot into Symptoms.
 # No LLM here, so detection behaves the same every time (important on stage).
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 
 from common import registry
 from common.config import get_config
 from doctor.monitor import Snapshot
+
+
+LOOP_SYMPTOMS = {"repeated_call_loop", "token_spike"}
 
 
 @dataclass
@@ -137,7 +141,7 @@ def detect_token_spike(snap: Snapshot, cfg: dict) -> list[Symptom]:
     return out
 
 
-def _empty_result(output: str | None) -> bool | None:
+def empty_result(output: str | None) -> bool | None:
     # True = search returned nothing useful, None = can't tell (not a search result).
     try:
         data = json.loads(output or "")
@@ -149,6 +153,11 @@ def _empty_result(output: str | None) -> bool | None:
     return not hits or all(not h.get("snippet") or not h.get("score") for h in hits)
 
 
+def error_answer(output: str | None) -> bool:
+    # The finance agent did answer, but only to say that it could not check the invoice.
+    return bool(re.search(r'"decision"\s*:\s*"error"', output or ""))
+
+
 def detect_empty_results(snap: Snapshot, cfg: dict) -> list[Symptom]:
     # Search tools that answer, but with nothing useful: the index behind them is broken.
     out = []
@@ -156,7 +165,7 @@ def detect_empty_results(snap: Snapshot, cfg: dict) -> list[Symptom]:
     for s in snap.tool_spans:
         if s["error"]:
             continue
-        empty = _empty_result(s["output"])
+        empty = empty_result(s["output"])
         if empty is not None:
             groups[(s["agent"], s["tool_name"])].append((empty, s["ts"]))
     for (agent, tool), items in groups.items():
@@ -196,8 +205,28 @@ def detect_upstream_bad_output(snap: Snapshot, cfg: dict) -> list[Symptom]:
             for agent in downstream]
 
 
+def detect_answers_without_tools(snap: Snapshot, cfg: dict) -> list[Symptom]:
+    # Every agent has to look things up before it answers. One that answers without using a tool is making
+    # it up, even when nothing errors. This reads the traces, so it costs no AI calls.
+    out = []
+    used_tools = {s["run_id"] for s in snap.tool_spans}
+    by_agent = defaultdict(list)
+    for r in snap.runs:
+        if r["status"] == "ok":
+            by_agent[r["agent"]].append(r)
+    for agent, runs in by_agent.items():
+        guessed = [r for r in runs if r["run_id"] not in used_tools]
+        rate = len(guessed) / len(runs)
+        if len(runs) >= cfg["min_runs"] and rate >= cfg["no_tool_rate"]:
+            out.append(Symptom("answers_without_tools", agent, None, round(rate, 2), cfg["no_tool_rate"],
+                               min(r["started_at"] for r in guessed),
+                               [f"{len(guessed)}/{len(runs)} answers were given without looking anything up"]))
+    return out
+
+
 DETECTORS = [detect_tool_errors, detect_latency, detect_llm_errors, detect_run_failures, detect_loops,
-             detect_token_spike, detect_empty_results, detect_health_drop, detect_upstream_bad_output]
+             detect_token_spike, detect_empty_results, detect_health_drop, detect_upstream_bad_output,
+             detect_answers_without_tools]
 
 
 def detect(snap: Snapshot) -> list[Symptom]:

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from common import db
+from common import db, usage
 from doctor import monitor
 from doctor.monitor import check_answer, golden_set
 from fleet.finance_agent import FinanceAgent, get_purchase_order, seed_golden_po
@@ -78,6 +78,23 @@ def test_answer_without_po_is_ignored():
     save_po("run3", '{"status": "failed", "summary": "no quotes"}')
     save_po("run4", "not json")
     assert db.query("SELECT COUNT(*) AS n FROM purchase_orders")[0]["n"] == 0
+
+
+def test_only_real_tasks_create_purchase_orders(monkeypatch):
+    # A golden question used to leave a real order behind on every health check.
+    from fleet import procurement_agent
+    monkeypatch.setattr(procurement_agent, "http_get", lambda url, params: {"item": params["item"], "quotes": [
+        {"vendor": "eXtra Enterprise", "unit_price": 3950, "currency": "SAR"}]})
+    task = "Compare quotes for 10 laptops and draft a PO."
+
+    def orders():
+        return db.query("SELECT COUNT(*) AS n FROM purchase_orders")[0]["n"]
+    for purpose in ("schedule", "change", "incident", "verify", "judge"):
+        with usage.purpose(purpose):
+            assert procurement_agent.ProcurementAgent().run(task)["status"] == "ok"
+    assert orders() == 0
+    procurement_agent.ProcurementAgent().run(task)
+    assert orders() == 1
 
 
 def test_missing_po_is_a_tool_error():

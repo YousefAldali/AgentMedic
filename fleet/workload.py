@@ -1,10 +1,12 @@
 # Sends a steady stream of realistic English and Arabic tasks to the fleet.
 import itertools
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import httpx
 
+from common import db, usage
 from common.config import get_config, service_url
 from fleet.base_agent import BaseAgent, ToolError
 from fleet.finance_agent import FinanceAgent, invoice_task
@@ -76,19 +78,36 @@ def warm_cache() -> None:
         print(f"cache warm-up skipped: {e}", flush=True)
 
 
+def pace(started: float) -> float:
+    # Seconds between two tasks of the same agent. The traffic is simulated, so when nothing has happened
+    # for a while (no failure test, no error, no incident) it slows down instead of using up tokens.
+    cfg = get_config()["workload"]
+    now = time.time()
+    recent = now - cfg["idle_after_s"]
+    busy = (started >= recent or db.get_control("doctor.reset_at", 0) >= recent
+            or db.query("SELECT 1 FROM incidents WHERE status = 'open' OR resolved_at >= ? LIMIT 1", (recent,))
+            or db.query("SELECT 1 FROM spans WHERE error IS NOT NULL AND ts >= ? LIMIT 1", (now - 60,)))
+    return cfg["interval_s"] if busy else cfg["idle_interval_s"]
+
+
 def run_forever(stop: threading.Event) -> None:
     cfg = get_config()["workload"]
+    started, paused = time.time(), False
     warm_cache()
     fleet = build_fleet()
     # Every agent gets one new task per interval, spread out so they don't all start at once.
     # An agent whose last task is still running (a slow model) skips its turn instead of
     # queueing more work, so a slow model never builds a backlog it can't catch up on.
-    gap = cfg["interval_s"] / len(fleet)
     busy: dict[str, Future] = {}
     with ThreadPoolExecutor(max_workers=cfg["max_concurrent"]) as pool:
         while not stop.is_set():
             for name, agent in fleet.items():
-                if name not in busy or busy[name].done():
+                if usage.over_limit():
+                    if not paused:
+                        print("[workload] paused: the last hour reached llm.max_tokens_per_hour", flush=True)
+                    paused = True
+                elif name not in busy or busy[name].done():
+                    paused = False
                     busy[name] = pool.submit(_run_one, agent, next_task(name))
-                if stop.wait(gap):
+                if stop.wait(pace(started) / len(fleet)):
                     break

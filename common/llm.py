@@ -6,13 +6,14 @@
 # - Chaos hook: control key "llm.chaos" = {"mode": "none|slow|rate_limit", "latency_ms": N}
 #   degrades the PRIMARY model only.
 # - Fix hook: control key "llm.route_to_backup" = true sends fleet calls to BACKUP_MODEL.
+# - Every call is written to the token ledger (common/usage.py) with what it was for.
 #
 # Messages and tools use the OpenAI chat format.
 import json
 import time
 from dataclasses import dataclass, field
 
-from common import db
+from common import db, usage
 from common.config import env, get_config
 
 
@@ -123,6 +124,7 @@ def chat(messages: list[dict], tools: list[dict] | None = None, *,
     _apply_chaos(is_primary)
     resp = _complete(model, messages, tools, agent)
     resp.latency_ms = (time.perf_counter() - start) * 1000
+    usage.record(agent, resp.model or model, resp.tokens_in, resp.tokens_out)
     return resp
 
 
@@ -146,10 +148,10 @@ def _complete(model: str, messages: list[dict], tools: list[dict] | None, agent:
         except json.JSONDecodeError:
             args = {"_raw": tc.function.arguments}
         calls.append(ToolCall(tc.id, tc.function.name, args))
-    usage = resp.usage
+    used = resp.usage
     return LLMResponse(
         msg.content, calls,
-        getattr(usage, "prompt_tokens", 0) or 0,
-        getattr(usage, "completion_tokens", 0) or 0,
+        getattr(used, "prompt_tokens", 0) or 0,
+        getattr(used, "completion_tokens", 0) or 0,
         model,
     )

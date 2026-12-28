@@ -75,6 +75,38 @@ def call_dependency(dependency: str, key: str, fetch: Callable[[], dict]) -> dic
     return result
 
 
+def for_model(result: dict) -> str:
+    # What the model reads from a tool result. The trace keeps everything (the doctor's rules need it), but
+    # the model re-reads each result on every later step, so search hits that score far below the best one
+    # and fields it can't use (ids, scores, its own query) are left out.
+    hits = result.get("results") if isinstance(result, dict) else None
+    if hits and all(isinstance(h, dict) for h in hits):
+        cut = max(h.get("score") or 0 for h in hits) * get_config()["agents"]["search_keep_score"]
+        result = {k: v for k, v in result.items() if k != "query"}
+        result["results"] = [{"title": h.get("title"), "snippet": h.get("snippet")}
+                             for h in hits if (h.get("score") or 0) >= cut]
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+
+# Small models sometimes repeat a call they already have the answer to, up to the step cap. The first time they get
+# this instead of the same result, which is usually enough. If not, the next request has no tools (last_request).
+ASKED_AGAIN = ("Same call, same result as before. You already have everything you need: do not call this tool again, "
+               "write your final answer now.")
+
+
+def last_request(system_prompt: str, task: str, answers: dict[tuple, str]) -> list[dict]:
+    # Everything looked up so far as plain text, then the task: no tool to call and no earlier calls to copy.
+    # The task has to come last. The other way round, a small model stopped comparing and took the first offer.
+    found = "\n".join(f"{tool} {arguments}: {content}" for (tool, arguments), content in answers.items())
+    return [{"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"You already looked this up:\n{found}\n\n{task}"}]
+
+
+def may_change(result: dict) -> bool:
+    # Trying again makes sense after an error or while something is still pending, not after a full answer.
+    return isinstance(result, dict) and ("error" in result or result.get("status") == "pending")
+
+
 class BaseAgent:
     name: str = "base"
     tools: dict[str, Tool] = {}
@@ -93,6 +125,8 @@ class BaseAgent:
                     {"role": "user", "content": task}]
         schemas = [t.schema for t in self.tools.values()]
         total_tokens, step = 0, 0
+        answers: dict[tuple, str] = {}  # what each tool call of this run returned
+        told: set[tuple] = set()  # the calls the model already heard ASKED_AGAIN for
         started = time.time()
 
         def finish(status: str, answer: str | None = None) -> dict:
@@ -105,10 +139,12 @@ class BaseAgent:
                     tracer.log_span(run_id, self.name, step, "error", error="run killed by the doctor",
                                     prompt_version=version)
                     return finish("killed")
+                asked = time.time()
                 try:
                     resp = llm.chat(messages, schemas, agent=self.name)
                 except llm.LLMError as e:
-                    tracer.log_span(run_id, self.name, step, "error", error=str(e), prompt_version=version)
+                    tracer.log_span(run_id, self.name, step, "error", error=str(e), prompt_version=version,
+                                    latency_ms=(time.time() - asked) * 1000)
                     return finish("failed")
 
                 total_tokens += resp.tokens_in + resp.tokens_out
@@ -122,7 +158,7 @@ class BaseAgent:
                                     error=f"token budget {budget} exceeded", prompt_version=version)
                     return finish("killed")
 
-                if not resp.tool_calls:
+                if not resp.tool_calls or not schemas:
                     tracer.log_span(run_id, self.name, step, "final", output=resp.content,
                                     model=resp.model, prompt_version=version)
                     return finish("ok", resp.content)
@@ -131,10 +167,19 @@ class BaseAgent:
                     {"id": c.id, "type": "function",
                      "function": {"name": c.name, "arguments": json.dumps(c.arguments, ensure_ascii=False)}}
                     for c in resp.tool_calls]})
+                stuck = False
                 for call in resp.tool_calls:
                     result = self._run_tool(run_id, step, call, version)
-                    messages.append({"role": "tool", "tool_call_id": call.id,
-                                     "content": json.dumps(result, ensure_ascii=False)})
+                    content = for_model(result)
+                    same = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=False))
+                    if answers.get(same) == content and not may_change(result):
+                        content, stuck = ASKED_AGAIN, stuck or same in told
+                        told.add(same)
+                    else:
+                        answers[same] = content
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+                if stuck:
+                    messages, schemas = last_request(system_prompt, task, answers), []
 
             tracer.log_span(run_id, self.name, step, "error",
                             error=f"step cap {max_steps} reached", prompt_version=version)

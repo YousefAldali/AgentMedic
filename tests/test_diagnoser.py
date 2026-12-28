@@ -4,10 +4,12 @@ import time
 
 import pytest
 
-from common import llm
+from common import llm, registry
+from common.config import get_config
 from doctor import diagnoser
+from doctor.correlator import Candidate
 from doctor.diagnoser import Board, Fix, Hypothesis, apply_guards, diagnose, root_causes
-from tests.conftest import candidate
+from tests.conftest import candidate, symptom
 
 MIXED = {"total": 6, "4xx": 2, "5xx": 3, "other": 1}
 ONLY_5XX = {"total": 3, "4xx": 0, "5xx": 3, "other": 0}
@@ -114,6 +116,10 @@ def fake_llm(monkeypatch, replies):
     monkeypatch.setattr(llm, "chat", lambda *a, **k: llm.LLMResponse(next(replies), [], 100, 50, "fake"))
 
 
+def always_ask_the_model(monkeypatch):
+    monkeypatch.setitem(get_config()["doctor"], "use_llm", "always")
+
+
 def llm_json(*hyps):
     return json.dumps({"hypotheses": [
         {"cause": c, "affected_agents": ["procurement"], "evidence_for": [], "evidence_against": [],
@@ -129,6 +135,7 @@ def test_llm_board_is_used_and_still_guarded(monkeypatch):
 
 
 def test_llm_board_with_one_hypothesis_is_retried(monkeypatch):
+    always_ask_the_model(monkeypatch)
     fake_llm(monkeypatch, [llm_json(("only one", 0.9)), llm_json(("outage", 0.9), ("other", 0.1))])
     board = diagnose([candidate(status="down", errors=ONLY_5XX)], time.time() - 30)
     assert board.source == "llm"
@@ -136,6 +143,7 @@ def test_llm_board_with_one_hypothesis_is_retried(monkeypatch):
 
 
 def test_invalid_llm_replies_fall_back_to_rules(monkeypatch):
+    always_ask_the_model(monkeypatch)
     fake_llm(monkeypatch, ["not json at all", '{"hypotheses": [{"cause": "x", "confidence": 7}]}'])
     board = diagnose([candidate(status="down", errors=ONLY_5XX)], time.time() - 30)
     assert board.source == "rules (LLM fallback)"
@@ -150,3 +158,87 @@ def test_llm_error_falls_back_to_rules(monkeypatch):
     board = diagnose([candidate(status="up", errors=MIXED)], time.time() - 30)
     assert board.source == "rules (LLM fallback)"
     assert root_causes(board) == []
+
+
+# ---------------------------------------------------------------- the model is only asked when it can help
+OUTAGE = {"status": "down", "errors": ONLY_5XX}
+UNCLEAR = {"status": "up", "errors": MIXED}
+RULE_FIXES = [("open_circuit_breaker", "vendor_api"), ("enable_fallback", "vendor_api")]
+
+
+@pytest.mark.parametrize("mode, evidence, tried, asked", [
+    ("when_unclear", OUTAGE, [], False),                                   # the health endpoint proves it
+    ("when_unclear", UNCLEAR, [], True),                                   # nobody can prove anything
+    ("when_unclear", OUTAGE, RULE_FIXES, True),                            # the proven fixes did not help
+    ("when_unclear", OUTAGE, [("switch_model", "llm")], False),            # something else was tried, this was not
+    ("always", OUTAGE, [], True),
+    ("never", UNCLEAR, [], False),
+])
+def test_when_the_model_is_asked(monkeypatch, mode, evidence, tried, asked):
+    monkeypatch.setitem(get_config()["doctor"], "use_llm", mode)
+    fake_llm(monkeypatch, [llm_json(("outage", 0.9), ("other", 0.1))])
+    board = diagnose([candidate(**evidence)], time.time() - 30, tried)
+    assert (board.source == "llm") is asked
+
+
+def test_one_unexplained_symptom_among_proven_ones_is_enough_to_ask(monkeypatch):
+    fake_llm(monkeypatch, [llm_json(("outage", 0.9), ("other", 0.1))])
+    hr = Candidate("agent:hr", "agent", ["hr"], [], [symptom("health_score_drop", "hr", None, 0.25, 0.75)], None)
+    assert diagnose([candidate(**OUTAGE), hr], time.time() - 30).source == "llm"
+
+
+def test_failures_of_an_agent_that_uses_the_broken_service_are_explained_by_it(monkeypatch):
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("the model was asked"))
+    failing = Candidate("agent:procurement", "agent", ["procurement"], [],
+                        [symptom("run_failure_rate", "procurement", None, 0.8, 0.5)], None)
+    assert diagnose([candidate(**OUTAGE), failing], time.time() - 30).source == "rules"
+
+
+def test_the_model_is_not_asked_beyond_the_token_limit(monkeypatch):
+    monkeypatch.setattr(diagnoser.usage, "over_limit", lambda: True)
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("the model was asked"))
+    assert diagnose([candidate(**UNCLEAR)], time.time() - 30).source == "rules (LLM fallback)"
+
+
+def test_the_brief_for_the_model_has_the_facts_and_no_raw_timestamps():
+    cands = [candidate(**OUTAGE)]
+    brief = diagnoser.evidence_brief(cands, diagnoser.agent_context(["procurement"], time.time() - 30))
+    data = json.loads(brief)
+    assert data["symptom_groups"][0]["service_says"] == {"status": "down", "data_integrity": "ok"}
+    assert data["symptom_groups"][0]["errors"] == ONLY_5XX
+    assert data["agents"]["procurement"]["prompt"] == "v1, the last known-good version"
+    assert str(int(time.time()))[:6] not in brief
+
+
+# ---------------------------------------------------------------- names as a model writes them
+@pytest.mark.parametrize("written, agents", [
+    (["HR agent"], ["hr"]), (["hr", "HR", "the hr-agent"], ["hr"]), (["Finance Agent", "procurement"], ["finance", "procurement"]),
+    (["three agents", "everyone", "supporting staff"], []), ([], []),
+])
+def test_agent_names_are_understood_and_unknown_ones_dropped(written, agents):
+    assert diagnoser.canonical_agents(written) == agents
+
+
+@pytest.mark.parametrize("written, target", [("HR agent", "hr"), ("hr_db.get_leave_balance", "hr_db"), ("LLM", "llm"),
+                                             ("knowledge base", "knowledge_base"), ("three", "three")])
+def test_targets_match_whole_words_only(written, target):
+    assert diagnoser.canonical_target(written) == target
+
+
+# ---------------------------------------------------------------- a new prompt is not guilty by itself
+def deploy(agent: str) -> None:
+    registry.activate(agent, registry.add_version(agent, "a harmless rewording"))
+
+
+def test_a_harmless_new_prompt_is_not_blamed_for_an_outage():
+    deploy("procurement")
+    board = diagnose([candidate(**OUTAGE)], time.time() - 30)
+    assert [h.cause for h in root_causes(board)] == ["vendor_api outage (status=down)"]
+    prompt = next(h for h in board.hypotheses if "bad prompt" in h.cause)
+    assert prompt.confidence == 0.3 and "not at its own answers" in prompt.evidence_against[0]
+
+
+def test_a_new_prompt_is_blamed_when_the_agent_itself_misbehaves():
+    deploy("hr")
+    guessing = Candidate("agent:hr", "agent", ["hr"], [], [symptom("answers_without_tools", "hr", None, 1.0, 0.5)], None)
+    assert [h.cause for h in root_causes(diagnose([guessing], time.time() - 30))] == ["bad prompt deployed for hr"]

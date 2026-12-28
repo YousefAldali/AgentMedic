@@ -7,6 +7,7 @@
 # python run.py --services-only  # only the simulated HR, supplier and knowledge base services
 # python run.py --seconds 30     # stop automatically after 30 s
 # python run.py --check          # check the setup (add --api to test the AI model with one tiny call)
+# python run.py --tokens         # where the AI tokens of the last hour went
 # python run.py --clear-faults   # while running: turn every failure off and restore the known-good prompts
 import argparse
 import importlib
@@ -67,6 +68,22 @@ def port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+def ports(dashboard: bool) -> dict[str, int]:
+    cfg = get_config()
+    used = {name: cfg["services"][name]["port"] for name in SERVICES}
+    if dashboard:
+        used |= {"dashboard": cfg["dashboard"]["port"], "office feed": cfg["dashboard"]["status_port"]}
+    return used
+
+
+def stop_if_running(dashboard: bool = False) -> None:
+    # Called before the database is touched. A second copy would use the first one's services and empty its database.
+    busy = [f"{port} ({name})" for name, port in ports(dashboard).items() if port_in_use(port)]
+    if busy:
+        sys.exit(f"Already in use: port {', '.join(busy)}. If AgentMedic is still running, stop it first (Ctrl+C). "
+                 "Otherwise pick other ports in config.yaml.")
+
+
 def check(test_api: bool) -> int:
     problems = 0
 
@@ -111,16 +128,16 @@ def check(test_api: bool) -> int:
         line("OK" if key else "FAIL", "LLM_API_KEY " + ("set" if key else "MISSING: add it to .env"))
     line("OK" if fleet else "FAIL", f"FLEET_MODEL {fleet or 'MISSING: add the model name to .env'}, "
          f"doctor {env('DOCTOR_MODEL') or fleet or '-'}")
-    line("WARN", f"AgentMedic calls your AI model all the time: 4 agents get a new task every "
-         f"{get_config()['workload']['interval_s']} s and health checks run every "
-         f"{get_config()['health']['interval_s']} s. Stop it (Ctrl+C) when you are done")
+    work, limit = get_config()["workload"], get_config()["llm"].get("max_tokens_per_hour")
+    line("WARN", f"AgentMedic calls your AI model the whole time it runs: the 4 agents get a new task every "
+         f"{work['interval_s']} s, and every {work['idle_interval_s']} s once nothing has happened for "
+         f"{work['idle_after_s'] / 60:.0f} minutes. Stop it (Ctrl+C) when you are done. "
+         + (f"Limit: {limit:,} tokens an hour" if limit else
+            "To set a limit, use llm.max_tokens_per_hour in config.yaml"))
 
-    cfg = get_config()
-    ports = {name: svc["port"] for name, svc in cfg["services"].items()}
-    ports.update({"dashboard": cfg["dashboard"]["port"], "office feed": cfg["dashboard"]["status_port"]})
-    running = {name: port_in_use(p) for name, p in ports.items()}
+    running = {name: port_in_use(p) for name, p in ports(dashboard=True).items()}
     if all(running.values()):
-        line("OK", "everything is running: open http://localhost:%d" % cfg["dashboard"]["port"])
+        line("OK", "everything is running: open http://localhost:%d" % get_config()["dashboard"]["port"])
     elif not any(running.values()):
         line("WARN", "nothing is running yet: start it with  python run.py --reset")
     else:
@@ -136,6 +153,13 @@ def check(test_api: bool) -> int:
 
     print("\nAll good." if problems == 0 else f"\n{problems} problem(s) to fix.")
     return 1 if problems else 0
+
+
+def show_tokens() -> int:
+    from common import usage
+    db.init_db()
+    print("The last hour: " + usage.report(time.time() - 3600))
+    return 0
 
 
 def clear_faults() -> int:
@@ -158,10 +182,13 @@ def main() -> None:
     ap.add_argument("--seconds", type=float, default=0, help="auto-stop after N seconds")
     ap.add_argument("--check", action="store_true", help="check the setup and exit")
     ap.add_argument("--api", action="store_true", help="with --check: also test the real model")
+    ap.add_argument("--tokens", action="store_true", help="show where the AI tokens of the last hour went and exit")
     ap.add_argument("--clear-faults", action="store_true", help="turn every failure off in a running system and exit")
     args = ap.parse_args()
     if args.check:
         sys.exit(check(args.api))
+    if args.tokens:
+        sys.exit(show_tokens())
     if args.clear_faults:
         sys.exit(clear_faults())
 
@@ -174,12 +201,14 @@ def main() -> None:
         if not ready:
             sys.exit("AgentMedic needs an AI model. Copy .env.example to .env, pick LLM_PROVIDER (or LLM_BASE_URL), "
                      "and set LLM_API_KEY and FLEET_MODEL. Then check it with:  python run.py --check --api")
+    stop_if_running(dashboard=not args.no_dashboard)
     db.init_db(reset=args.reset)
     registry.seed_prompts()
     from fleet.finance_agent import seed_golden_po
     seed_golden_po()
     print(f"AgentMedic | model {env('FLEET_MODEL') or '-'} | db={get_config()['db_path']}")
 
+    started = time.time()
     procs = start_services()
     log = None
     from chaos.faults import reset_all
@@ -229,6 +258,9 @@ def main() -> None:
         stop_services(procs)
         if log:
             log.close()
+        if not args.services_only:
+            from common import usage
+            print("\nThis run (at most the last hour): " + usage.report(started))
         print("\nStopped.")
 
 

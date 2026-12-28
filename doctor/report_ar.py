@@ -20,6 +20,8 @@ SYMPTOM = {
     "empty_results_rate": "نتائج بحث فارغة أو غير مفيدة",
     "health_score_drop": "انخفاض درجة فحوص الصحة",
     "upstream_bad_output": "مخرجات غير صالحة من الوكيل السابق",
+    "answers_without_tools": "إجابات دون الرجوع إلى أي نظام",
+    "service_unhealthy": "الخدمة نفسها تبلّغ عن عطل",
 }
 STATUS = {"down": "متوقف", "erroring": "يعيد أخطاء", "degraded": "بطيء", "unreachable": "لا يمكن الوصول إليه",
           "up": "يعمل", "primary": "النموذج الأساسي", "backup": "النموذج الاحتياطي"}
@@ -33,6 +35,9 @@ ACTION = {
 RESULT = {"done": "تم", "pending": "بانتظار الموافقة", "rejected": "رُفض", "not approved in time": "لم تتم الموافقة في الوقت المحدد",
           "refused": "مرفوض لأنه ممنوع", "unavailable": "غير متاح", "failed": "فشل"}
 TIER = {"auto": "تلقائي", "approval": "يتطلب موافقة بشرية", "forbidden": "ممنوع"}
+SPENT_ON = {"incident": "فحص بقية الوكلاء", "verify": "التحقق من نجاح الإصلاح", "replay": "إعادة تنفيذ المهام الفاشلة",
+            "diagnose": "البحث عن السبب", "report": "كتابة التقرير"}
+EVIDENCE_SHOWN = 3  # evidence items per hypothesis and side in the Arabic table
 # Status as the predicate of "ما زال" (accusative), e.g. "ما زال متوقفًا".
 STATUS_STILL = {"down": "متوقفًا", "erroring": "يعيد أخطاء", "degraded": "بطيئًا", "unreachable": "خارج الخدمة",
                 "up": "يعمل"}
@@ -124,6 +129,10 @@ EVIDENCE_PATTERNS = [
     (r"^p95 LLM latency (\d+) ms over (\d+) calls", lambda m: f"زمن الاستجابة (p95) {m[1]} مللي ثانية عبر {m[2]} استدعاء"),
     (r"^(\d+)/(\d+) (\w+) calls returned nothing useful", lambda m: f"{m[1]} من أصل {m[2]} عمليات بحث لم تُرجع نتائج مفيدة"),
     (r"^HTTP (\d+)", lambda m: f"رمز الخطأ HTTP {m[1]}"),
+    (r"^(\d+)/(\d+) answers were given without looking anything up",
+     lambda m: f"{m[1]} من أصل {m[2]} من الإجابات أُعطيت دون الرجوع إلى أي نظام"),
+    (r"^(\w+) reported a failure (\d+) times in a row", lambda m: f"أبلغ فحص الصحة في {name(m[1])} عن عطل {m[2]} مرات متتالية"),
+    (r"^(\w+)'s symptoms point at a system it uses", lambda m: f"أعراض {name(m[1])} تشير إلى نظام يستخدمه، لا إلى إجاباته"),
 ]
 
 
@@ -142,6 +151,15 @@ def evidence_ar(text: str, translated: dict) -> str | None:
     if sym:
         return symptom_ar({"agent": sym[1], "type": sym[2], "dependency": sym[3], "value": sym[4], "threshold": sym[5]})
     return _match(text, EVIDENCE_PATTERNS)
+
+
+def table_cell(texts: list[str]) -> str:
+    # One cell of a report table. A line break or | in the model's own words would break the row.
+    return " · ".join(" ".join(x.replace("|", "/").split()) for x in texts) or "-"
+
+
+def has_fixed_wording(cause: str) -> bool:
+    return _match(cause, CAUSE_PATTERNS) is not None
 
 
 def cause_ar(h: dict, translated: dict) -> str:
@@ -180,18 +198,46 @@ def escalation_ar(reason: str) -> str:
     if m:
         return (f"الأدلة غير حاسمة: أقوى فرضية بلغت ثقتها {m[1]}% فقط، بينما يتطلب التنفيذ {m[2]}% على الأقل، "
                 "ولا يوجد إجراء آمن مناسب، لذلك لم يُخمّن AgentMedic.")
-    if "no safe automatic fix" in reason:
-        return "السبب الجذري المرجّح لا يملك إصلاحًا تلقائيًا آمنًا، لذلك لم يُخمّن AgentMedic."
-    if "could not be verified" in reason:
-        return "تعذّر التحقق من تعافي النظام بعد عدة محاولات تشخيص."
+    m = re.search(r"The fix (\w+)\((\w+)\) was (rejected|not approved)", reason)
+    if m:
+        fix = f"«{ACTION.get(m[1], m[1])}» ({name(m[2])})"
+        return (f"رُفض الإجراء {fix}" if m[3] == "rejected" else f"لم تصل الموافقة على الإجراء {fix} في الوقت المحدد") + \
+            "، لذلك ما زالت المشكلة قائمة."
+    for english, arabic in (
+            ("no safe automatic fix", "السبب الجذري المرجّح لا يملك إصلاحًا تلقائيًا آمنًا، لذلك لم يُخمّن AgentMedic."),
+            ("could not be verified", "تعذّر التحقق من تعافي النظام بعد عدة محاولات تشخيص."),
+            ("internal error", "واجه AgentMedic خطأ داخليًا فتوقف عن معالجة هذه الحادثة."),
+            ("was stopped while", "أُوقف AgentMedic أثناء معالجة هذه الحادثة.")):
+        if english in reason:
+            return arabic
     return "لم يتمكن AgentMedic من حل الحادثة بثقة كافية."
+
+
+def _count_ar(n: int, one: str, two: str, few: str, many: str) -> str:
+    # Arabic counts in four forms: one, two, 3 to 10, and more.
+    return {1: one, 2: two}.get(n) or f"{n} {few if 3 <= n <= 10 else many}"
+
+
+def tasks_ar(n: int) -> str:
+    return _count_ar(n, "مهمة فعلية واحدة", "مهمتين فعليتين", "مهام فعلية", "مهمة فعلية")
+
+
+def rounds_ar(n: int) -> str:
+    return _count_ar(n, "جولة فحص ناجحة واحدة", "جولتي فحص ناجحتين", "جولات فحص ناجحة", "جولة فحص ناجحة")
 
 
 def verification_ar(detail: str) -> str:
     parts = []
-    for agent, p, t in re.findall(r"(\w+) golden checks (\d+)/(\d+)", detail):
-        parts.append(f"فحوص الصحة ل{name(agent)}: {p} من {t}")
+    for agent, passed, total, tasks in re.findall(
+            r"(\w+) (?:golden checks (\d+)/(\d+)|finished (\d+) real tasks?)", detail):
+        parts.append(f"أنجز {name(agent)} {tasks_ar(int(tasks))} بنجاح" if tasks else
+                     f"فحوص الصحة ل{name(agent)}: {passed} من {total}")
     return "، ".join(parts) or "—"
+
+
+def tokens_ar(tokens: dict) -> str:
+    spent = "، ".join(f"{SPENT_ON[p]} {n:,}" for p, n in tokens.items() if p in SPENT_ON)
+    return f"{sum(tokens.values()):,}" + (f" ({spent})" if spent else "")
 
 
 def render(f: dict, text: dict, translated: dict | None = None) -> str:
@@ -203,7 +249,8 @@ def render(f: dict, text: dict, translated: dict | None = None) -> str:
         "",
         f"**الحالة:** {status}  ",
         f"**زمن الاكتشاف:** {_secs(f['first_symptom_at'], f['opened_at'])} · "
-        f"**زمن التعافي:** {_secs(f['first_symptom_at'], f['recovered_at'])}",
+        f"**زمن التعافي:** {_secs(f['first_symptom_at'], f['recovered_at'])}  ",
+        f"**رموز الذكاء الاصطناعي التي استهلكها AgentMedic:** {tokens_ar(f['tokens'])}",
         "",
         "## الملخص",
         text["summary_ar"],
@@ -230,8 +277,8 @@ def render(f: dict, text: dict, translated: dict | None = None) -> str:
 
         def cell(items):
             out = [x for x in (evidence_ar(i, tr) for i in items) if x]
-            return " · ".join(x.replace("|", "/") for x in out[:3]) or "-"
-        lines.append(f"| {cause_ar(h, tr)} | {h['confidence']:.0%} | {verdict} | {cell(h['evidence_for'])} | "
+            return table_cell(out[:EVIDENCE_SHOWN])
+        lines.append(f"| {table_cell([cause_ar(h, tr)])} | {h['confidence']:.0%} | {verdict} | {cell(h['evidence_for'])} | "
                      f"{cell(h['evidence_against'])} |")
     lines += ["", "## الإجراءات المنفذة", ""]
     if f["actions"]:
@@ -239,14 +286,19 @@ def render(f: dict, text: dict, translated: dict | None = None) -> str:
         lines += [f"| {ACTION.get(a['action'], a['action'])} | {name(a['target'])} | {TIER.get(a['tier'], a['tier'])} | "
                   f"{RESULT.get(a['status'], a['status'])} |" for a in f["actions"]]
     else:
-        lines.append("لم يُنفَّذ أي إجراء، لأن أي فرضية لم تبلغ درجة الثقة اللازمة لإجراء آمن.")
+        lines.append("لم يُنفَّذ أي إجراء، لعدم وجود إصلاح تلقائي آمن للسبب الجذري." if f["root_causes"] else
+                     "لم يُنفَّذ أي إجراء، لأن أي فرضية لم تبلغ درجة الثقة اللازمة لإجراء آمن.")
     lines += ["", "## التحقق من التعافي"]
     for v in f["verification"]:
         mark = "ناجحة" if v["ok"] else "فاشلة"
-        lines.append(f"- الجولة {v['round']}: **{mark}**، {verification_ar('; '.join(v['probes'].values()))}")
+        live = "، ".join(x for x in (evidence_ar(i, tr) for i in v["live_symptoms"]) if x)
+        lines.append(f"- الجولة {v['round']}: **{mark}**، {verification_ar('; '.join(v['probes'].values()))}"
+                     + (f" | أعراض ما زالت ظاهرة: {live}" if live else ""))
+    if not f["verification"]:
+        lines.append("لم يصل العلاج إلى هذه المرحلة.")
     if f["follow_up"]:
         lines += ["", "## الوضع الحالي والمتابعة"]
-        lines += [f"- {x[1] if isinstance(x, (list, tuple)) else x}" for x in f["follow_up"]]
+        lines += [f"- {ar}" for _, ar in f["follow_up"]]
     lines += ["", "## التوصيات الوقائية"]
     lines += [f"- {x}" for x in text["prevention_ar"]]
     return "\n".join(lines) + "\n"

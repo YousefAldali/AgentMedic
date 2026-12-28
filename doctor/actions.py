@@ -6,13 +6,14 @@
 #   forbidden -> refused and logged (deleting data, editing records, credentials)
 import json
 import time
-
-import httpx
 from dataclasses import dataclass
 from typing import Callable
 
-from common import db, registry
+import httpx
+
+from common import db, registry, usage
 from common.config import env, get_config, service_url
+from doctor.detectors import error_answer
 
 AUTO, APPROVAL, FORBIDDEN = "auto", "approval", "forbidden"
 FORBIDDEN_WORDS = ("delete", "drop", "truncate", "wipe", "purge", "credential", "password", "edit_record")
@@ -25,6 +26,7 @@ class Action:
     description: str
     do: Callable[[str], dict]
     undo: Callable[[str, dict], None]
+    on: str = ""  # what it works on. Only actions with a value here are offered to the doctor's model.
 
 
 def _swap(key: str, value) -> dict:
@@ -67,7 +69,8 @@ def _rebuild_index(target: str) -> dict:
 
 
 def _replay(agent: str) -> dict:
-    # Re-runs the work that failed during the incident, once its cause is fixed.
+    # Re-runs the real work that failed during the incident, once its cause is fixed (golden questions are
+    # not work, so they are never replayed).
     # procurement: regenerates the invalid POs (same PO ids, so invoices still match).
     # other agents: re-runs failed runs, or answers flagged as errors.
     since = time.time() - get_config()["doctor"]["replay_window_s"]
@@ -77,18 +80,22 @@ def _replay(agent: str) -> dict:
         for row in db.query("SELECT po_id FROM purchase_orders WHERE valid = 0 AND ts >= ? AND run_id != 'seed' "
                             "ORDER BY ts DESC LIMIT 10", (since,)):
             tried += 1
-            fixed += regenerate_po(row["po_id"])
+            with usage.purpose("replay"):
+                fixed += regenerate_po(row["po_id"])
         return {"replayed": tried, "fixed": fixed}
     from fleet.workload import build_fleet
     runner = build_fleet()[agent]
+    killed_before = db.get_control(f"agent.{agent}.kill_before", 0)  # runs told to stop count as failed
     rows = db.query("SELECT r.task, r.status, s.output FROM runs r LEFT JOIN spans s "
                     "ON s.run_id = r.run_id AND s.kind = 'final' WHERE r.agent = ? AND r.started_at >= ? "
-                    "AND r.task NOT LIKE '[replay]%' ORDER BY r.started_at DESC LIMIT 30", (agent, since))
-    failed = [r["task"] for r in rows if r["status"] != "ok" or '"decision": "error"' in (r["output"] or "")]
+                    "AND r.source = 'work' AND (r.status != 'running' OR r.started_at < ?) "
+                    "ORDER BY r.started_at DESC LIMIT 30", (agent, since, killed_before))
+    failed = [r["task"] for r in rows if r["status"] != "ok" or error_answer(r["output"])]
     for task in list(dict.fromkeys(failed))[:10]:
         tried += 1
-        result = runner.run(f"[replay] {task}")
-        fixed += result["status"] == "ok" and '"decision": "error"' not in (result["answer"] or "")
+        with usage.purpose("replay"):
+            result = runner.run(f"[replay] {task}")
+        fixed += result["status"] == "ok" and not error_answer(result["answer"])
     return {"replayed": tried, "fixed": fixed}
 
 
@@ -98,25 +105,26 @@ def _noop(target: str, saved: dict) -> None:
 
 ACTIONS = [
     Action("open_circuit_breaker", AUTO, "Stop calling a failing dependency (fail fast, no retry storm).",
-           lambda t: _swap(f"circuit.{t}", "open"), _restore("circuit.{}", "closed")),
+           lambda t: _swap(f"circuit.{t}", "open"), _restore("circuit.{}", "closed"), on="service"),
     Action("close_circuit_breaker", AUTO, "Resume calling a dependency that is healthy again.",
            lambda t: _swap(f"circuit.{t}", "closed"), _restore("circuit.{}", "closed")),
     Action("enable_fallback", AUTO, "Serve the last good cached data while a dependency's breaker is open.",
-           lambda t: _swap(f"fallback.{t}", True), _restore("fallback.{}", False)),
+           lambda t: _swap(f"fallback.{t}", True), _restore("fallback.{}", False), on="service"),
     Action("disable_fallback", AUTO, "Stop serving cached data for a dependency.",
            lambda t: _swap(f"fallback.{t}", False), _restore("fallback.{}", False)),
     Action("switch_model", AUTO, "Route fleet LLM calls to the backup model (target: llm).",
-           lambda t: _swap("llm.route_to_backup", True), _restore("llm.route_to_backup", False)),
+           lambda t: _swap("llm.route_to_backup", True), _restore("llm.route_to_backup", False), on="llm"),
     Action("kill_run", AUTO, "Stop every run of an agent that is in progress now (target: agent name).",
-           lambda t: _swap(f"agent.{t}.kill_before", time.time()), _restore("agent.{}.kill_before", 0)),
+           lambda t: _swap(f"agent.{t}.kill_before", time.time()), _restore("agent.{}.kill_before", 0), on="agent"),
     Action("set_step_cap", AUTO, "Cap an agent's steps and tokens per run so loops end quickly (target: agent).",
-           _set_caps, _unset_caps),
+           _set_caps, _unset_caps, on="agent"),
     Action("replay_run", AUTO, "Re-run an agent's work that failed during the incident (target: agent).",
-           _replay, _noop),
+           _replay, _noop, on="agent"),
     Action("rollback_prompt", APPROVAL, "Activate the agent's last known-good prompt version (target: agent).",
-           _rollback_prompt, lambda t, s: registry.activate(t, s["previous"]) if s.get("previous") else None),
+           _rollback_prompt, lambda t, s: registry.activate(t, s["previous"]) if s.get("previous") else None,
+           on="agent"),
     Action("rebuild_index", APPROVAL, "Rebuild the knowledge base search index from the source documents.",
-           _rebuild_index, _noop),
+           _rebuild_index, _noop, on="knowledge_base"),
 ]
 REGISTRY = {a.name: a for a in ACTIONS}
 
@@ -181,15 +189,25 @@ def decide(approval_id: int, approve: bool, by: str = "human") -> None:
                ("approved" if approve else "rejected", by, time.time(), approval_id))
 
 
+def expire_approvals(incident_id: int) -> None:
+    # Nobody is waiting for these answers any more, so stop asking for them.
+    db.execute("UPDATE approvals SET status = 'expired', decided_at = ? WHERE incident_id = ? AND status = 'pending'",
+               (time.time(), incident_id))
+
+
 def wait_for_decision(approval_id: int, timeout_s: float, poll_s: float = 1.0,
                       while_waiting: Callable[[], None] | None = None, every_s: float = 5.0) -> dict:
+    # Returns the request once a human decided, or as "expired" when nobody did in time.
     # while_waiting runs every few seconds, so the doctor keeps watching the fleet
     # while a human decides.
     deadline = time.time() + timeout_s
     next_check = time.time() + every_s
     while True:
+        if time.time() >= deadline:
+            db.execute("UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ? AND status = 'pending'",
+                       (time.time(), approval_id))
         row = db.query("SELECT * FROM approvals WHERE id = ?", (approval_id,))[0]
-        if row["status"] != "pending" or time.time() >= deadline:
+        if row["status"] != "pending":
             return row
         if while_waiting and time.time() >= next_check:
             next_check = time.time() + every_s

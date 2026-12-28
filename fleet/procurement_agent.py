@@ -4,7 +4,7 @@ import json
 import threading
 import time
 
-from common import db
+from common import db, usage
 from common.config import service_url
 from fleet.base_agent import BaseAgent, Tool, call_dependency, http_get
 
@@ -92,6 +92,7 @@ class ProcurementAgent(BaseAgent):
 
     def run(self, task: str) -> dict:
         result = super().run(task)
-        if result["status"] == "ok" and not task.startswith("[replay]"):
+        # Only real tasks create orders: a golden question or a replay must not leave one behind.
+        if result["status"] == "ok" and usage.current_purpose() == "work" and not task.startswith("[replay]"):
             save_po(result["run_id"], result["answer"])
         return result

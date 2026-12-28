@@ -15,12 +15,15 @@ from common.config import db_path
 # cache: last good response per dependency and key, served when a fallback is enabled.
 # purchase_orders: procurement's output, read by the finance agent (the cascade path).
 # approvals: approval-tier actions waiting for a human click (dashboard or CLI).
+# llm_usage: one row per AI call and what it was for (see common/usage.py).
+# runs.source: what the run was for: 'work' = a real task, otherwise a purpose from common/usage.py.
+# health_checks.full: 1 = every golden question was asked, 0 = a small sample.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY, agent TEXT, task TEXT,
     status TEXT,
     total_tokens INTEGER DEFAULT 0, total_steps INTEGER DEFAULT 0,
-    started_at REAL, ended_at REAL
+    started_at REAL, ended_at REAL, source TEXT DEFAULT 'work'
 );
 CREATE TABLE IF NOT EXISTS spans (
     id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, agent TEXT, step INTEGER,
@@ -32,12 +35,14 @@ CREATE TABLE IF NOT EXISTS spans (
 CREATE INDEX IF NOT EXISTS idx_spans_agent_ts ON spans(agent, ts);
 CREATE INDEX IF NOT EXISTS idx_runs_agent_ts ON runs(agent, started_at);
 CREATE TABLE IF NOT EXISTS health_checks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, score REAL, details TEXT, ts REAL
+    id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT, score REAL, details TEXT, ts REAL,
+    prompt_version INTEGER, model TEXT, full INTEGER
 );
 CREATE TABLE IF NOT EXISTS incidents (
     id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT,
     symptoms TEXT, hypotheses TEXT, actions TEXT, root_causes TEXT,
-    opened_at REAL, resolved_at REAL, report_md TEXT, report_md_ar TEXT
+    opened_at REAL, resolved_at REAL, report_md TEXT, report_md_ar TEXT,
+    first_symptom_at REAL, recovered_at REAL, tokens INTEGER
 );
 CREATE TABLE IF NOT EXISTS actions_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, incident_id INTEGER, action TEXT,
@@ -65,7 +70,19 @@ CREATE TABLE IF NOT EXISTS cache (
     dependency TEXT, key TEXT, value TEXT, ts REAL,
     PRIMARY KEY (dependency, key)
 );
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, purpose TEXT, incident_id INTEGER,
+    agent TEXT, model TEXT, tokens_in INTEGER, tokens_out INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts);
 """
+
+# Columns that did not exist in the first versions; init_db adds them to older databases.
+NEW_COLUMNS = {
+    "runs": {"source": "TEXT DEFAULT 'work'"},
+    "health_checks": {"prompt_version": "INTEGER", "model": "TEXT", "full": "INTEGER"},
+    "incidents": {"first_symptom_at": "REAL", "recovered_at": "REAL", "tokens": "INTEGER"},
+}
 
 
 def connect() -> sqlite3.Connection:
@@ -101,11 +118,11 @@ def init_db(reset: bool = False) -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
-        # Columns added after Phase 1; add them to older databases too.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(incidents)")}
-        for col in ("first_symptom_at", "recovered_at"):
-            if col not in cols:
-                conn.execute(f"ALTER TABLE incidents ADD COLUMN {col} REAL")
+        for table, columns in NEW_COLUMNS.items():
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for col, kind in columns.items():
+                if col not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
 
 
 def execute(sql: str, params: tuple = ()) -> int:
@@ -139,7 +156,7 @@ def set_control(key: str, value: Any) -> None:
 
 # Tables that grow with every agent step. Rows older than the retention time are deleted,
 # so the database stays small however long it runs. Incidents and their reports are kept.
-PRUNE = {"spans": "ts", "runs": "started_at", "health_checks": "ts", "doctor_events": "ts"}
+PRUNE = {"spans": "ts", "runs": "started_at", "health_checks": "ts", "doctor_events": "ts", "llm_usage": "ts"}
 
 
 def prune(keep_s: float) -> int:

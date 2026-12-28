@@ -1,16 +1,21 @@
 # DIAGNOSE: builds the hypothesis board.
-# The doctor LLM returns strict JSON, validated with pydantic (one retry).
-# If the LLM fails twice: a deterministic rule-based board.
+# The rules go first: when they have direct proof for every symptom, that board is used and no AI call is
+# made (the model could not overrule the proof anyway, see add_proof_floor). Only unclear evidence goes to
+# the doctor LLM, which returns strict JSON, validated with pydantic (one retry). If it fails twice, the
+# rule-based board is used. config.yaml: doctor.use_llm.
 # Either way the board keeps competing hypotheses with evidence for and against.
 import json
+import re
 import time
 
 from pydantic import BaseModel, Field, ValidationError
 
-from common import db, llm, registry
+from common import db, llm, registry, usage
 from common.config import get_config
 from doctor.actions import REGISTRY
 from doctor.correlator import Candidate, read_state
+from doctor.detectors import LOOP_SYMPTOMS
+from doctor.monitor import latest_score
 
 
 class Fix(BaseModel):
@@ -20,7 +25,7 @@ class Fix(BaseModel):
 
 class Hypothesis(BaseModel):
     cause: str
-    affected_agents: list[str]
+    affected_agents: list[str] = []
     evidence_for: list[str] = []
     evidence_against: list[str] = []
     confidence: float = Field(ge=0, le=1)
@@ -37,13 +42,13 @@ SERVICE_FAILING = {"down", "erroring", "unreachable", "degraded"}
 
 SYSTEM_PROMPT = (
     "You are the diagnosis stage of AgentMedic, a reliability agent for a fleet of enterprise AI agents. "
-    "You receive symptoms grouped by dependency (candidates), the true state of each service from its "
-    "health endpoint, and per-agent context (LLM call stats, prompt versions). "
-    "Build a hypothesis board: several competing root causes, each with evidence for and against and a "
-    "confidence from 0 to 1. Rules: keep at least 2 hypotheses; only lower a hypothesis's confidence when "
-    "you have evidence against it; several independent faults can be true at the same time; never trust an "
-    "agent's own description of its success; proposed_fix may only use the allowed actions listed. "
-    "Reply with ONLY a JSON object of the form "
+    "You get symptoms grouped by what they point at, what each service's own health endpoint says, and facts "
+    "about each agent. List 2 to 4 competing root causes, each with evidence for and against (at most 3 short "
+    "items each) and a confidence from 0 to 1. Lower a confidence only when there is evidence against it. "
+    "Several independent faults can be true at once. Never trust an agent's own description of its success. "
+    "proposed_fix may only use: "
+    + ", ".join(f"{a.name}({a.on})" for a in REGISTRY.values() if a.on) + ". "
+    "Reply with ONLY a JSON object: "
     '{"hypotheses": [{"cause": str, "affected_agents": [str], "evidence_for": [str], '
     '"evidence_against": [str], "confidence": float, "proposed_fix": [{"action": str, "target": str}]}]}'
 )
@@ -59,11 +64,10 @@ def agent_context(agents: list[str], since: float) -> dict:
             "SELECT COUNT(*) AS n FROM spans WHERE kind = 'error' AND agent = ? AND ts >= ?",
             (a, since))[0]["n"]
         prompt = registry.active_info(a)
-        health = db.query("SELECT score, ts FROM health_checks WHERE agent = ? ORDER BY id DESC LIMIT 1", (a,))
         ctx[a] = {"llm": {"calls": stats["calls"], "errors": errors, "avg_ms": round(stats["avg_ms"])},
                   "prompt": {"active": prompt["version"], "last_known_good": registry.last_known_good(a),
                              "deployed_at": prompt["created_at"]},
-                  "health_score": health[0]["score"] if health else None}
+                  "health_score": latest_score(a)}
     return ctx
 
 
@@ -118,9 +122,6 @@ def _service_hypotheses(c: Candidate, evidence: list[str]) -> list[Hypothesis]:
     return hyps
 
 
-LOOP_SYMPTOMS = {"repeated_call_loop", "token_spike"}
-
-
 def rule_board(candidates: list[Candidate], ctx: dict) -> Board:
     hyps = []
     affected = sorted({a for c in candidates for a in c.agents})
@@ -152,7 +153,7 @@ def rule_board(candidates: list[Candidate], ctx: dict) -> Board:
                     cause=f"runaway tool loop in {agent}", affected_agents=[agent],
                     evidence_for=[e for e in evidence if any(k in e for k in ("loop", "token", "called", "used"))],
                     confidence=0.85,
-                    proposed_fix=[Fix(action="kill_run", target=agent), Fix(action="set_step_cap", target=agent)]))
+                    proposed_fix=[Fix(action="set_step_cap", target=agent), Fix(action="kill_run", target=agent)]))
             if types - LOOP_SYMPTOMS:
                 hyps.append(Hypothesis(
                     cause=f"{agent} gives wrong answers or fails without a dependency error",
@@ -170,10 +171,11 @@ def rule_board(candidates: list[Candidate], ctx: dict) -> Board:
                                evidence_against=against, confidence=0.05,
                                proposed_fix=[Fix(action="switch_model", target="llm")]))
 
+    misbehaving = {a for c in candidates if c.kind == "agent" for a in c.agents} | set(upstream)
     for a in sorted(set(affected) | set(upstream)):
         p = ctx[a]["prompt"]
         good = p["active"] == p["last_known_good"]
-        evidence_for = []
+        evidence_for, evidence_against = [], []
         if not good:
             evidence_for.append(f"active prompt v{p['active']} is not the last known-good v{p['last_known_good']}")
             if p.get("deployed_at"):
@@ -181,12 +183,18 @@ def rule_board(candidates: list[Candidate], ctx: dict) -> Board:
                                     "before the first symptom")
             if a in upstream:
                 evidence_for.append(f"{a}'s output is what the downstream agents fail on")
+        if good:
+            evidence_against.append(f"active prompt v{p['active']} is the last known-good version")
+        elif a not in misbehaving:
+            evidence_against.append(f"{a}'s symptoms point at a system it uses, not at its own answers")
+        # Work that consumers of this agent's output could not finish is redone after the rollback.
+        consumers = [] if good else [d for d, ups in registry.upstream().items() if a in ups]
         hyps.append(Hypothesis(
             cause=f"bad prompt deployed for {a}", affected_agents=[a],
-            evidence_for=evidence_for,
-            evidence_against=[f"active prompt v{p['active']} is the last known-good version"] if good else [],
-            confidence=0.05 if good else 0.8,
-            proposed_fix=[Fix(action="rollback_prompt", target=a)]))
+            evidence_for=evidence_for, evidence_against=evidence_against,
+            confidence=0.05 if good else 0.8 if a in misbehaving else 0.3,
+            proposed_fix=[Fix(action="rollback_prompt", target=a)]
+            + ([Fix(action="replay_run", target=x) for x in [a, *consumers]] if consumers else [])))
 
     hyps.sort(key=lambda h: -h.confidence)
     return Board(hypotheses=hyps, source="rules")
@@ -214,15 +222,39 @@ def _extract_json(text: str) -> str:
     return text[start:end + 1]
 
 
+def evidence_brief(candidates: list[Candidate], ctx: dict) -> str:
+    # The facts for the doctor's model, as short text. Raw timestamps become "since N s", and fields that
+    # say nothing (or say it twice) are left out.
+    now = time.time()
+    groups = []
+    for c in candidates:
+        group = {"points_at": c.dependency, "kind": c.kind,
+                 "symptoms": [f"{s.describe()}, since {now - s.first_seen:.0f} s: {'; '.join(s.evidence[:2])}"
+                              for s in c.symptoms]}
+        if c.state:
+            group["service_says"] = {k: v for k, v in c.state.items()
+                                     if k in ("status", "data_integrity", "index_integrity", "error")}
+        if c.errors and c.errors["total"]:
+            group["errors"] = c.errors
+        if c.healthy_agents:
+            group["healthy_users"] = c.healthy_agents
+        groups.append(group)
+    agents = {}
+    for a, facts in ctx.items():
+        p = facts["prompt"]
+        prompt = f"v{p['active']}, the last known-good version"
+        if p["active"] != p["last_known_good"]:
+            prompt = f"v{p['active']}, not known good (last known good: v{p['last_known_good']})"
+            if p.get("deployed_at"):
+                prompt += f", live for {now - p['deployed_at']:.0f} s"
+        agents[a] = {"llm": facts["llm"], "prompt": prompt, "test_score": facts["health_score"]}
+    return json.dumps({"symptom_groups": groups, "agents": agents}, ensure_ascii=False, separators=(",", ":"),
+                      default=str)
+
+
 def llm_board(candidates: list[Candidate], ctx: dict) -> Board | None:
-    payload = {
-        "candidates": [c.to_dict() for c in candidates],
-        "agent_context": ctx,
-        "allowed_actions": {a.name: {"tier": a.tier, "description": a.description} for a in REGISTRY.values()},
-        "now": time.time(),
-    }
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)}]
+                {"role": "user", "content": evidence_brief(candidates, ctx)}]
     tokens = 0
     for _ in range(2):
         resp = llm.chat(messages, agent="doctor", role="doctor")
@@ -251,16 +283,27 @@ def known_targets() -> set[str]:
     return set(cfg["services"]) | set(registry.dependencies()) | {"llm"}
 
 
+def _find_name(text: str, known: set[str]) -> str | None:
+    # The known name inside a loose one: "vendor_api.get_quotes" -> vendor_api, "HR agent" -> hr.
+    # Whole words only, so "three" is not hr.
+    flat = text.strip().lower().replace(" ", "_").replace("-", "_")
+    if flat in known:
+        return flat
+    for name in sorted(known, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", flat):
+            return name
+    return None
+
+
 def canonical_target(target: str) -> str:
     # Maps loose names from the LLM ("vendor_api.get_quotes", "Vendor API") to a real target.
-    known = known_targets()
-    if target in known:
-        return target
-    flat = target.lower().replace(" ", "_")
-    for name in sorted(known, key=len, reverse=True):
-        if name in flat:
-            return name
-    return target
+    return _find_name(target, known_targets()) or target
+
+
+def canonical_agents(names: list[str]) -> list[str]:
+    # The same for agents. Names that are not agents are dropped.
+    found = (_find_name(n, set(registry.dependencies())) for n in names)
+    return sorted({n for n in found if n})
 
 
 def _state(target: str, by_dep: dict) -> dict:
@@ -307,6 +350,7 @@ def apply_guards(board: Board, candidates: list[Candidate]) -> Board:
     services = get_config()["services"]
     cascades = {a for c in candidates if c.kind == "cascade" for a in c.agents + [c.dependency]}
     for h in board.hypotheses:
+        h.affected_agents = canonical_agents(h.affected_agents)
         for fix in h.proposed_fix:
             fix.target = canonical_target(fix.target)
         touched = sorted({f.target for f in h.proposed_fix if f.target in services})
@@ -341,18 +385,47 @@ def apply_guards(board: Board, candidates: list[Candidate]) -> Board:
     return board
 
 
-def diagnose(candidates: list[Candidate], since: float) -> Board:
-    agents = sorted({a for c in candidates for a in c.agents}
-                    | {c.dependency for c in candidates if c.kind == "cascade"})
-    ctx = agent_context(agents, since)
-    try:
-        board = llm_board(candidates, ctx)
-    except llm.LLMError:
-        board = None
+def broken_parts(causes: list[Hypothesis]) -> set[str]:
+    # What the confirmed causes say is broken: services, "llm", or agents (bad prompt, loop).
+    return {i.split(":")[-1] for h in causes for i in cause_ids(h)}
+
+
+def unexplained(candidates: list[Candidate], causes: list[Hypothesis]) -> list[Candidate]:
+    # Symptom groups that no confirmed cause accounts for. An agent's own symptoms are explained if the
+    # agent itself or something it depends on is known to be broken.
+    broken, deps = broken_parts(causes), registry.dependencies()
+    return [c for c in candidates if c.dependency not in broken
+            and not (c.kind == "agent" and broken & {c.agents[0], *deps.get(c.agents[0], [])})]
+
+
+def _context_for(candidates: list[Candidate], since: float) -> dict:
+    return agent_context(sorted({a for c in candidates for a in c.agents}
+                                | {c.dependency for c in candidates if c.kind == "cascade"}), since)
+
+
+def diagnose_by_rules(candidates: list[Candidate], since: float) -> Board:
+    return apply_guards(rule_board(candidates, _context_for(candidates, since)), candidates)
+
+
+def diagnose(candidates: list[Candidate], since: float, tried: list[tuple[str, str]] = ()) -> Board:
+    # tried: fixes that were applied and did not bring recovery. If the rules have nothing else to offer,
+    # their proof was not the whole story, and the model is asked after all.
+    rules = diagnose_by_rules(candidates, since)
+    causes, mode = root_causes(rules), get_config()["doctor"]["use_llm"]
+    out_of_ideas = bool(tried) and {(f.action, f.target) for h in causes for f in h.proposed_fix} <= set(tried)
+    if mode == "never" or (mode == "when_unclear" and not unexplained(candidates, causes) and not out_of_ideas):
+        return rules
+    ctx = _context_for(candidates, since)
+    board = None
+    if not usage.over_limit():
+        try:
+            with usage.purpose("diagnose"):
+                board = llm_board(candidates, ctx)
+        except llm.LLMError:
+            pass
     if board is None:
-        board = rule_board(candidates, ctx)
-        board.source = "rules (LLM fallback)"
-        return apply_guards(board, candidates)
+        rules.source = "rules (LLM fallback)"
+        return rules
     return apply_guards(add_proof_floor(board, rule_board(candidates, ctx)), candidates)
 
 

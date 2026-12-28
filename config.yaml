@@ -16,13 +16,18 @@ agents:
   default_max_steps: 50        # high on purpose so the runaway-loop fault (F5) can happen
   default_token_budget: null   # no budget until the doctor sets one
   tool_timeout_s: 5
+  search_keep_score: 0.5       # the model only reads search hits scoring at least this share of the best hit
 
 workload:
   interval_s: 6                # every agent gets a new task this often
+  idle_after_s: 300            # nothing happened for this long: the simulated traffic slows down to save tokens,
+  idle_interval_s: 20          # and speeds up again at the first error, failure test or incident
   max_concurrent: 4
 
 llm:
   timeout_s: 60
+  max_tokens_per_hour: null    # e.g. 500000. At the limit the simulated traffic and the regular test questions
+                               # pause, and the doctor keeps working with its rules only
 
 chaos:
   slow_delay_s: 4              # delay added by the "slow" fault mode
@@ -50,22 +55,29 @@ tools:
   get_purchase_order: procurement
 
 health:
-  interval_s: 120              # golden health checks run this often (each one calls the AI model)
+  interval_s: 120              # regular test round: one golden question per system each agent uses
+  max_interval_s: 480          # the gap doubles up to this while everyone passes; any problem resets it
+  watch_changes_every_s: 2     # a new prompt or model gets every golden question at once (looking is free)
   first_run_after_s: 5
   healthy_score: 1.0           # score an agent needs to count as recovered after a fix
 
 doctor:
-  poll_interval_s: 5           # how often the doctor checks the traces
+  use_llm: when_unclear        # who diagnoses: when_unclear = the rules, and the AI model only if they can't
+                               # prove the cause; always = the AI model every time; never = rules only
+  poll_interval_s: 2           # how often the doctor checks the traces (no AI calls, so this is free)
   window_s: 30                 # how far back each check looks
+  service_bad_looks: 2         # a service reporting a failure this many checks in a row is a symptom
   min_tool_calls: 3            # ignore tools with fewer calls than this in the window
   tool_error_rate: 0.5         # fraction of failed tool calls that counts as a symptom
   tool_error_streak: 3         # this many failures in a row counts as a symptom
-  latency_high_ms: 5000        # p95 LLM latency that counts as a symptom
+  latency_high_ms: 5000        # p95 LLM latency that counts as a symptom. Raise it for a slow model (a local one, or
+                               # one that thinks first), or its normal speed is reported as a failure
   min_llm_calls: 2             # LLM calls an agent needs in the window before latency counts
   loop_repeat: 5               # the same tool call with the same arguments this often in one run = loop
   token_spike_per_run: 15000   # tokens used by a single run that count as a spike
   empty_results_rate: 0.5      # share of empty/irrelevant search results that counts as a symptom
   health_drop_below: 0.75     # golden-check score below this counts as a symptom
+  no_tool_rate: 0.5            # share of answers given without using any tool that counts as a symptom
   bad_output_rate: 0.5         # share of invalid upstream outputs (e.g. POs) that counts as a symptom
   min_outputs: 2
   llm_error_count: 2           # LLM call errors in the window that count as a symptom
@@ -75,10 +87,12 @@ doctor:
   verify_passes: 3             # consecutive passing checks needed to call it recovered
   verify_interval_s: 3
   verify_max_rounds: 8
+  verify_give_up_after: 3      # the same questions failed this often in a row: diagnose again instead of asking on
   max_diagnose_loops: 3        # then escalate to a human
-  escalation_cooldown_s: 120   # after escalating, don't reopen the same problem for this long
+  escalation_cooldown_s: 120   # after escalating, don't reopen the same problem for this long;
+  escalation_max_cooldown_s: 1800   # doubles up to this every time the same problem comes back
   half_open_requests: 5        # real test requests that must all succeed before closing a breaker
-  on_demand_checks_s: 20       # on a new incident, health-check every agent (waits at most this long)
+  on_demand_checks_s: 20       # on a new incident, test the agents that look fine (waits at most this long)
   approval_timeout_s: 300      # how long to wait for a human to approve an approval-tier action
   safe_max_steps: 4           # step cap set on an agent stuck in a loop
   safe_token_budget: 6000     # token budget set on an agent stuck in a loop

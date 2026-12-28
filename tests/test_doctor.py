@@ -27,7 +27,7 @@ def doc(monkeypatch):
     monkeypatch.setattr(doctor_mod, "verify", fake_verify)
     d = doctor_mod.Doctor()
     d.verify_calls = verify_calls
-    monkeypatch.setattr(d, "check_everyone", lambda incident_id: None)
+    monkeypatch.setattr(d, "check_the_rest", lambda inc: None)
     return d
 
 
@@ -66,7 +66,7 @@ def test_escalates_at_once_when_root_cause_has_no_safe_fix(doc, monkeypatch):
     no_fix = Board(hypotheses=[
         Hypothesis(cause="tool sends a garbled item name", affected_agents=["procurement"], confidence=0.8),
         Hypothesis(cause="noise", affected_agents=["procurement"], confidence=0.1)])
-    monkeypatch.setattr(doctor_mod, "diagnose", lambda c, s: no_fix)
+    monkeypatch.setattr(doctor_mod, "diagnose", lambda c, s, tried: no_fix)
     doc.handle([symptom()], time.time() - 30)
     assert incident()["status"] == "escalated"
     assert doc.verify_calls == []
@@ -180,7 +180,7 @@ def test_root_causes_from_every_round_are_kept(doc, monkeypatch):
                                      confidence=0.85, proposed_fix=[Fix(action="set_step_cap", target="procurement")]),
                           Hypothesis(cause="noise", affected_agents=["procurement"], confidence=0.1)]),
     ]
-    monkeypatch.setattr(doctor_mod, "diagnose", lambda c, s: rounds.pop(0))
+    monkeypatch.setattr(doctor_mod, "diagnose", lambda c, s, tried: rounds.pop(0))
     use_candidates(monkeypatch, candidate(status="down"))
     results = iter([(False, []), (True, [{"round": 1, "ok": True, "passes": 1, "probes": {}, "live_symptoms": []}])])
     monkeypatch.setattr(doctor_mod, "verify", lambda agents, since, cb: next(results))

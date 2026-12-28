@@ -203,6 +203,28 @@ def test_kill_run_stops_a_running_agent(monkeypatch):
     assert calls["n"] == 3
 
 
+def test_replay_redoes_failed_real_work_only(monkeypatch):
+    from common import usage
+    redone = []
+
+    class Agent:
+        def run(self, task):
+            redone.append((task, usage.current_purpose()))
+            return {"status": "ok", "answer": "done"}
+    monkeypatch.setattr("fleet.workload.build_fleet", lambda: {"hr": Agent()})
+    now = time.time()
+    db.set_control("agent.hr.kill_before", now - 5)
+    for i, (task, status, source, started) in enumerate([
+            ("failed work", "failed", "work", now - 20), ("failed work", "failed", "work", now - 15),
+            ("good work", "ok", "work", now - 20), ("a test question", "failed", "verify", now - 20),
+            ("stuck, told to stop", "running", "work", now - 30), ("running normally", "running", "work", now - 1)]):
+        db.execute("INSERT INTO runs(run_id, agent, task, status, source, started_at) VALUES(?, 'hr', ?, ?, ?, ?)",
+                   (f"r{i}", task, status, source, started))
+    out = actions.execute("replay_run", "hr", 1)
+    assert sorted(redone) == [("[replay] failed work", "replay"), ("[replay] stuck, told to stop", "replay")]
+    assert out["saved"] == {"replayed": 2, "fixed": 2}
+
+
 def test_approval_lifecycle():
     aid = actions.request_approval("rollback_prompt", "hr", 7, "bad prompt deployed for hr")
     assert [r["id"] for r in actions.pending_approvals()] == [aid]
@@ -212,9 +234,10 @@ def test_approval_lifecycle():
     assert actions.pending_approvals() == []
 
 
-def test_unanswered_approval_times_out_as_pending():
+def test_unanswered_approval_expires_and_is_not_offered_any_more():
     aid = actions.request_approval("rebuild_index", "knowledge_base", 7, "corrupted index")
-    assert actions.wait_for_decision(aid, timeout_s=0.2, poll_s=0.05)["status"] == "pending"
+    assert actions.wait_for_decision(aid, timeout_s=0.2, poll_s=0.05)["status"] == "expired"
+    assert actions.pending_approvals() == []
 
 
 def test_rejected_approval_is_not_overwritten():
