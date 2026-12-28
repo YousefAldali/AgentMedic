@@ -1,32 +1,32 @@
 {
-  "mode": "mock",
+  "mode": "scripted",
   "summary": {
     "AgentMedic": {
       "recovery_rate": 1.0,
-      "mean_recover_s": 34.5,
+      "mean_recover_s": 19.6,
       "root_cause_accuracy": 1.0,
       "wrong_actions": 0,
       "correct_escalations": "1/1",
-      "doctor_tokens": 0
+      "doctor_tokens": 64397
     },
     "Naive retry + restart": {
       "recovery_rate": 0.0,
       "mean_recover_s": null,
       "root_cause_accuracy": 0.0,
-      "wrong_actions": 102,
+      "wrong_actions": 136,
       "correct_escalations": "0/1",
-      "doctor_tokens": 0
+      "doctor_tokens": 5318
     }
   },
-  "finished_at": "2026-10-31 18:13",
-  "note": "Naive retry + restart results are from the full run on 2026-10-31 17:12-18:01 (its code did not change); AgentMedic was rerun after a fix that keeps root causes from every diagnosis round on the record.",
+  "finished_at": "2026-12-29 01:02",
+  "note": "Each scenario ran in its own fresh copy of the project, all at the same time.",
   "rows": [
     {
       "scenario": "F1",
       "faults": "F1",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 29.3,
+      "recover_s": 9.7,
       "escalated": false,
       "expected": "vendor_api",
       "found": "vendor_api",
@@ -34,7 +34,7 @@
       "expected_causes": 1,
       "actions": 2,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 4241,
       "fault_seen": true
     },
     {
@@ -42,7 +42,7 @@
       "faults": "F2",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 28.9,
+      "recover_s": 23.2,
       "escalated": false,
       "expected": "prompt:hr",
       "found": "prompt:hr",
@@ -50,7 +50,7 @@
       "expected_causes": 1,
       "actions": 1,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 2838,
       "fault_seen": true
     },
     {
@@ -58,7 +58,7 @@
       "faults": "F3",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 21.8,
+      "recover_s": 7.8,
       "escalated": false,
       "expected": "knowledge_base",
       "found": "knowledge_base",
@@ -66,7 +66,7 @@
       "expected_causes": 1,
       "actions": 1,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 6496,
       "fault_seen": true
     },
     {
@@ -74,7 +74,7 @@
       "faults": "F4",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 54.7,
+      "recover_s": 31.0,
       "escalated": false,
       "expected": "llm",
       "found": "llm",
@@ -82,7 +82,7 @@
       "expected_causes": 1,
       "actions": 1,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 10338,
       "fault_seen": true
     },
     {
@@ -90,7 +90,7 @@
       "faults": "F5",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 46.4,
+      "recover_s": 31.5,
       "escalated": false,
       "expected": "loop:procurement",
       "found": "loop:procurement",
@@ -98,7 +98,7 @@
       "expected_causes": 1,
       "actions": 2,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 3645,
       "fault_seen": true
     },
     {
@@ -106,7 +106,7 @@
       "faults": "F6",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 13.9,
+      "recover_s": 10.7,
       "escalated": false,
       "expected": "prompt:procurement",
       "found": "prompt:procurement",
@@ -114,7 +114,7 @@
       "expected_causes": 1,
       "actions": 3,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 4200,
       "fault_seen": true
     },
     {
@@ -138,7 +138,7 @@
       "faults": "F1 + F2",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 24.9,
+      "recover_s": 7.1,
       "escalated": false,
       "expected": "prompt:hr, vendor_api",
       "found": "prompt:hr, vendor_api",
@@ -146,7 +146,7 @@
       "expected_causes": 2,
       "actions": 3,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 5080,
       "fault_seen": true
     },
     {
@@ -154,7 +154,7 @@
       "faults": "F4 + F3",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 51.1,
+      "recover_s": 35.0,
       "escalated": false,
       "expected": "knowledge_base, llm",
       "found": "knowledge_base, llm",
@@ -162,7 +162,7 @@
       "expected_causes": 2,
       "actions": 2,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 12972,
       "fault_seen": true
     },
     {
@@ -170,7 +170,7 @@
       "faults": "F6 + F5",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 51.8,
+      "recover_s": 33.2,
       "escalated": false,
       "expected": "loop:procurement, prompt:procurement",
       "found": "loop:procurement, prompt:procurement",
@@ -178,7 +178,7 @@
       "expected_causes": 2,
       "actions": 5,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 6955,
       "fault_seen": true
     },
     {
@@ -186,7 +186,7 @@
       "faults": "F1 + F2 + F3",
       "remediator": "AgentMedic",
       "recovered": true,
-      "recover_s": 22.5,
+      "recover_s": 7.1,
       "escalated": false,
       "expected": "knowledge_base, prompt:hr, vendor_api",
       "found": "knowledge_base, prompt:hr, vendor_api",
@@ -194,7 +194,7 @@
       "expected_causes": 3,
       "actions": 4,
       "wrong_actions": 0,
-      "doctor_tokens": 0,
+      "doctor_tokens": 7632,
       "fault_seen": true
     },
     {
@@ -256,9 +256,9 @@
       "found": "-",
       "correct_causes": 0,
       "expected_causes": 1,
-      "actions": 29,
-      "wrong_actions": 29,
-      "doctor_tokens": 0,
+      "actions": 39,
+      "wrong_actions": 39,
+      "doctor_tokens": 2847,
       "fault_seen": true
     },
     {
@@ -304,8 +304,8 @@
       "found": "-",
       "correct_causes": 0,
       "expected_causes": 0,
-      "actions": 8,
-      "wrong_actions": 8,
+      "actions": 10,
+      "wrong_actions": 10,
       "doctor_tokens": 0,
       "fault_seen": true
     },
@@ -336,9 +336,9 @@
       "found": "-",
       "correct_causes": 0,
       "expected_causes": 2,
-      "actions": 19,
-      "wrong_actions": 19,
-      "doctor_tokens": 0,
+      "actions": 39,
+      "wrong_actions": 39,
+      "doctor_tokens": 2471,
       "fault_seen": true
     },
     {
@@ -368,8 +368,8 @@
       "found": "-",
       "correct_causes": 0,
       "expected_causes": 3,
-      "actions": 14,
-      "wrong_actions": 14,
+      "actions": 16,
+      "wrong_actions": 16,
       "doctor_tokens": 0,
       "fault_seen": true
     }
