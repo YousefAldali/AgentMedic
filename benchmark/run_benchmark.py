@@ -6,9 +6,9 @@
 #   python -m benchmark.run_benchmark --timeout 150      # seconds each remediator gets per scenario
 #   python -m benchmark.run_benchmark --only agentmedic  # rerun one side, keep the other side's last results
 #
-# A neutral judge decides recovery for both remediators the same way: every agent passes all
-# its golden checks and no symptom of any kind is visible, twice in a row. Results go to
-# benchmark/results/ as a markdown table, a CSV, a JSON file and a chart.
+# A neutral judge decides recovery for both remediators the same way: every agent passes all its golden
+# checks, no symptom of any kind is visible, and both are still true after every kind of request came up again.
+# Results go to benchmark/results/ as a markdown table, a CSV, a JSON file and a chart.
 import argparse
 import csv
 import json
@@ -20,14 +20,18 @@ from dataclasses import asdict, dataclass
 from benchmark.naive_agent import NaiveRemediator
 from chaos.faults import reset_all
 from chaos.scenarios import SCENARIOS, _identified, _incidents_since, inject, truth
-from common import db, registry
+from common import db, registry, usage
 from common.config import ROOT, get_config
 from doctor.detectors import detect
 from doctor.monitor import run_health_check, snapshot
+from fleet.workload import TASKS
 
 RESULTS = ROOT / "benchmark" / "results"
 CLEANUP = {"close_circuit_breaker", "disable_fallback"}
 SCRIPTED_DELAY_S = 0.15  # pretend each scripted AI reply takes this long, like a fast real model
+CONFIRM_MAX_S = 600  # if the simulated work stalls, don't wait longer than this to confirm a recovery
+RULE = ("Recovered means: every agent answers all its test questions correctly, no symptom is visible, and it stays "
+        "that way until every kind of request has come up again.")
 
 
 @dataclass
@@ -44,16 +48,38 @@ class Row:
     expected_causes: int
     actions: int
     wrong_actions: int
-    doctor_tokens: int
+    doctor_tokens: int  # AI tokens the remediator spent: finding causes, testing agents, redoing work
     fault_seen: bool
 
 
 # ---------------------------------------------------------------- the neutral judge
-def judge_healthy(agents: list[str]) -> bool:
-    for a in agents:
-        if run_health_check(a, source="judge")["score"] < 1.0:
-            return False
+def no_symptoms() -> bool:
     return not detect(snapshot(time.time() - 15))
+
+
+def judge_healthy(agents: list[str]) -> bool:
+    # Looking for symptoms costs no AI calls, so the test questions are only asked when there are none.
+    return (no_symptoms() and all(run_health_check(a, source="judge")["score"] >= 1.0 for a in agents)
+            and no_symptoms())
+
+
+def every_request_came_up(since: float) -> bool:
+    # An agent gets a new task only when its last one has ended, so one task more than its list has means
+    # that it went through every kind of task since then.
+    started = {r["agent"]: r["n"] for r in db.query(
+        "SELECT agent, COUNT(*) AS n FROM runs WHERE source = 'work' AND started_at >= ? GROUP BY agent", (since,))}
+    return all(started.get(agent, 0) > len(tasks) for agent, tasks in TASKS.items())
+
+
+def stays_healthy(since: float) -> bool:
+    # A failure that only some requests trigger (F5) looks fixed whenever nobody asks for them.
+    while time.time() < since + CONFIRM_MAX_S:
+        if not no_symptoms():
+            return False
+        if every_request_came_up(since):
+            return True
+        time.sleep(2)
+    return False
 
 
 def action_cause(action: str, target: str) -> str | None:
@@ -103,7 +129,7 @@ def run_one(sid: str, remediator, label: str, timeout_s: float, settle_s: float)
     inject(sid)
     remediator.reset()
     naive = isinstance(remediator, NaiveRemediator)
-    seen_broken, recovered_at, good_rounds = False, None, 0
+    seen_broken, recovered_at = False, None
     limit = t0 + (min(timeout_s, 90) if escalate else timeout_s)
     while time.time() < limit:
         if escalate:
@@ -111,26 +137,21 @@ def run_one(sid: str, remediator, label: str, timeout_s: float, settle_s: float)
                 break
             time.sleep(3)
             continue
-        ok = judge_healthy(agents)
-        if not ok:
-            seen_broken, good_rounds = True, 0
-        elif seen_broken:
-            good_rounds += 1
-            if good_rounds == 1:
-                first_ok = time.time()
-            if good_rounds >= 2:
-                recovered_at = first_ok
+        if not judge_healthy(agents):
+            seen_broken = True
+        elif seen_broken:  # the time limit is for getting well, not for proving that it lasts
+            healthy_since = time.time()
+            if stays_healthy(healthy_since) and judge_healthy(agents):
+                recovered_at = healthy_since
                 break
         time.sleep(2)
     incs = [] if naive else _incidents_since(t0)
-    acts = db.query("SELECT action, target, result FROM actions_log WHERE ts >= ? AND "
-                    + ("approved_by = 'naive baseline'" if naive else "incident_id IS NOT NULL"), (t0,))
+    # Only what was done within the time limit counts: the judge's last round may take longer.
+    acts = db.query("SELECT action, target, result FROM actions_log WHERE ts >= ? AND ts <= ? AND "
+                    + ("approved_by = 'naive baseline'" if naive else "incident_id IS NOT NULL"), (t0, limit))
     n_actions, wrong = score_actions(acts, expected, naive)
     found = set() if naive else _identified(incs)
-    tokens = 0
-    for i in incs:
-        if i["hypotheses"]:
-            tokens += json.loads(i["hypotheses"]).get("tokens", 0)
+    tokens = usage.by_group(t0)["incidents"]
     escalated = any(i["status"] == "escalated" for i in incs)
     row = Row(sid, " + ".join(SCENARIOS[sid]), label, recovered_at is not None,
               round(recovered_at - t0, 1) if recovered_at else None, escalated,
@@ -149,8 +170,9 @@ def run(ids: list[str], timeout_s: float, settle_s: float, only: str | None = No
     from doctor.monitor import run_health_forever
     from fleet.finance_agent import seed_golden_po
     from fleet.workload import run_forever as run_workload
-    from run import start_services, stop_services
+    from run import start_services, stop_if_running, stop_services
 
+    stop_if_running()
     db.init_db(reset=True)
     registry.seed_prompts()
     seed_golden_po()
@@ -233,19 +255,23 @@ def write_outputs(rows: list[Row], note: str = "", scripted: bool = False) -> di
                                                         "rows": [asdict(r) for r in rows]}, indent=2), encoding="utf-8")
     lines = ["# Benchmark: AgentMedic vs naive retry + restart", "",
              f"Mode: {'scripted AI replies' if scripted else 'real models'} · scenarios: {len(set(r.scenario for r in rows))}"
-             + (f"  \n{note}" if note else ""), "",
+             + (f"  \n{note}" if note else ""), "", RULE, "",
              "| Remediator | Recovery rate | Mean time to recover | Root causes found | Wrong / unnecessary actions | "
-             "Correct escalations (F10) |", "|---|---|---|---|---|---|"]
+             "Correct escalations (F10) | AI tokens per scenario |", "|---|---|---|---|---|---|---|"]
     for label, m in s.items():
         rate = f"{m['recovery_rate']:.0%}" if m["recovery_rate"] is not None else "-"
         mean = f"{m['mean_recover_s']} s" if m["mean_recover_s"] is not None else "-"
         acc = f"{m['root_cause_accuracy']:.0%}" if m["root_cause_accuracy"] is not None else "-"
-        lines.append(f"| {label} | {rate} | {mean} | {acc} | {m['wrong_actions']} | {m['correct_escalations']} |")
-    lines += ["", "| Scenario | Faults | Remediator | Recovered | Time (s) | Expected | Found | Actions | Wrong |",
-              "|---|---|---|---|---|---|---|---|---|"]
+        tokens = m["doctor_tokens"] / sum(r.remediator == label for r in rows)
+        lines.append(f"| {label} | {rate} | {mean} | {acc} | {m['wrong_actions']} | {m['correct_escalations']} | {tokens:,.0f} |")
+    if scripted:
+        lines += ["", "Tokens are estimated from the length of the scripted messages, without the doctor's own AI model: "
+                      "a scripted run has none, and it is only asked when the evidence is unclear (F10)."]
+    lines += ["", "| Scenario | Faults | Remediator | Recovered | Time (s) | Expected | Found | Actions | Wrong | AI tokens |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         lines.append(f"| {r.scenario} | {r.faults} | {r.remediator} | {'yes' if r.recovered else 'escalated' if r.escalated else 'no'} | "
-                     f"{r.recover_s or '-'} | {r.expected} | {r.found} | {r.actions} | {r.wrong_actions} |")
+                     f"{r.recover_s or '-'} | {r.expected} | {r.found} | {r.actions} | {r.wrong_actions} | {r.doctor_tokens:,} |")
     (RESULTS / "benchmark.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return s

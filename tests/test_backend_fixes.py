@@ -3,6 +3,8 @@
 import threading
 import time
 
+import pytest
+
 from common import db
 from doctor import actions, approvals
 
@@ -39,3 +41,21 @@ def test_doctor_keeps_checking_while_waiting_for_approval():
                                     while_waiting=lambda: calls.append(1))
     assert row["status"] == "approved"
     assert len(calls) >= 2
+
+
+@pytest.mark.parametrize("start", ["run", "scenarios", "benchmark"])
+def test_a_second_start_leaves_the_running_one_alone(monkeypatch, start):
+    # All three empty the database first. That used to happen even while another copy was using it.
+    import benchmark.run_benchmark
+    import chaos.scenarios
+    import run
+    monkeypatch.setenv("LLM_API_KEY", "x")
+    monkeypatch.setattr("sys.argv", ["run.py", "--reset"])
+    monkeypatch.setattr(run, "port_in_use", lambda port: True)
+    monkeypatch.setattr(run, "start_services", lambda: pytest.fail("started the services a second time"))
+    db.set_control("mark", "still here")
+    with pytest.raises(SystemExit) as stopped:
+        {"run": run.main, "scenarios": lambda: chaos.scenarios.run_checks(["F1"]),
+         "benchmark": lambda: benchmark.run_benchmark.run(["F1"], 1, 0)}[start]()
+    assert "Already in use" in str(stopped.value) and "8101" in str(stopped.value)
+    assert db.get_control("mark") == "still here"

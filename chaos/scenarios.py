@@ -110,8 +110,9 @@ def run_checks(ids: list[str], timeout_s: float = 180, settle_s: float = 12) -> 
     from doctor.monitor import run_health_forever
     from fleet.finance_agent import seed_golden_po
     from fleet.workload import run_forever as run_workload
-    from run import start_services, stop_services
+    from run import start_services, stop_if_running, stop_services
 
+    stop_if_running()
     db.init_db(reset=True)
     registry.seed_prompts()
     seed_golden_po()

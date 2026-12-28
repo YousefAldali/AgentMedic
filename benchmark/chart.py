@@ -16,6 +16,11 @@ TEXT, TEXT_2, GRID = "#e2e8f0", "#94a3b8", "#1e2a44"
 SERIES = {"AgentMedic": "#0fa595", "Naive retry + restart": "#9085e9"}
 
 
+def mode_label(mode: str | None) -> str:
+    # Never let a scripted run pass as a real one. ("mock" is what older result files say.)
+    return {"scripted": "scripted AI replies", "mock": "scripted AI replies", "real": "real models"}.get(mode, "mode unknown")
+
+
 def _metrics(summary: dict) -> list[tuple[str, str, dict, str]]:
     def pct(v):
         return None if v is None else v * 100
@@ -64,7 +69,7 @@ def draw(rows=None, summary: dict | None = None, mode: str | None = None, path=N
     scope = f"{n_scen} scenarios" if n_scen else "all scenarios"
     fig.text(0.02, 0.955, "AgentMedic vs naive retry + restart", color=TEXT, fontsize=14, fontweight="bold")
     fig.text(0.02, 0.905, f"{scope}, same faults and the same neutral judge · "
-             f"{'scripted model (MOCK)' if mode == 'mock' else 'real models'}", color=TEXT_2, fontsize=9)
+             f"{mode_label(mode)}", color=TEXT_2, fontsize=9)
     fig.subplots_adjust(left=0.03, right=0.985, top=0.74, bottom=0.1, wspace=0.35)
     fig.savefig(path, facecolor=SURFACE)
     plt.close(fig)
