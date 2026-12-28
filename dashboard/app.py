@@ -12,6 +12,7 @@ import base64
 import html
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -116,14 +117,10 @@ def section(title: str, hint: str = "", first: bool = False) -> str:
 # ---------------------------------------------------------- sidebar: test a failure
 @st.fragment(run_every="2s")
 def active_failures() -> None:
-    # Refreshes on its own, so it changes the moment a failure starts or ends.
-    st.caption("Active failures")
-    faults = data.active_faults()
-    if faults:
-        for f in faults:
-            st.caption(f"• {names.plain(f)}")
-    else:
-        st.caption("None. Everything is running normally.")
+    # Refreshes on its own, so it changes the moment a failure starts or ends. Drawn as one element: with one
+    # element per line, a finished failure stayed on the page when the list got shorter.
+    faults = [f"- {names.plain(f)}" for f in data.active_faults()]
+    st.caption("Active failures\n\n" + ("\n".join(faults) or "None. Everything is running normally."))
 
 
 with st.sidebar:
@@ -178,8 +175,7 @@ def banner(kind: str, icon: str, title: str, text: str, stat: tuple[str, str] | 
 @st.fragment(run_every="1s")
 def status_banner() -> None:
     approvals = pending_approvals()
-    incs = data.incidents(1)
-    latest = incs[0] if incs else None
+    latest = data.current_incident()
     if approvals:
         a = approvals[0]
         plain = names.ACTIONS.get(a["action"], a["action"])
@@ -203,11 +199,11 @@ def status_banner() -> None:
         banner("info", "stethoscope", "Problem found. The doctor is working on it",
                (f"Cause: {esc(causes)}. " if causes else "") + "You don't need to do anything unless it asks "
                "for your OK. Follow along in the doctor panel.", (f"{running}s", f"incident #{latest['id']}"))
-    elif latest and latest["status"] == "escalated" and time.time() - (latest["resolved_at"] or 0) < 600:
+    elif latest and latest["status"] == "escalated":
         banner("warn", "alert", "Handed to a person",
-               "The evidence was unclear, so the doctor did not guess. Read why in the <b>Reports</b> tab, "
+               f"{esc(names.handover(data.handover_reason(latest['id'])))} Read more in the <b>Reports</b> tab, "
                "then click <b>Reset everything</b> in the sidebar.", ("–", f"incident #{latest['id']}"))
-    elif latest and latest["status"] == "resolved" and time.time() - (latest["resolved_at"] or 0) < 600:
+    elif latest:
         causes = names.causes_sentence(latest["root_causes"]) or "the problem"
         banner("good", "check", "Fixed and checked",
                f"The doctor fixed {esc(causes)} and checked that every agent answers correctly again. "
@@ -215,10 +211,15 @@ def status_banner() -> None:
                (f"{latest['recover_s']}s" if latest["recover_s"] else "–", "time to fix"))
     else:
         cards = cards_now()
-        healthy = sum(c["status"] == "green" for c in cards)
-        banner("good", "shield", "Everything is working",
-               "All agents are answering correctly. To see the doctor at work, start a failure from the sidebar.",
-               (f"{healthy}/{len(cards)}", "agents healthy"))
+        stat = (f"{sum(c['status'] == 'green' for c in cards)}/{len(cards)}", "agents healthy")
+        failing = [names.AGENTS.get(c["agent"], c["agent"]) for c in cards if c["status"] == "red"]
+        if failing:
+            banner("warn", "alert", "Something looks wrong", f"Not working as it should: {esc(', '.join(failing))}. "
+                   "The doctor steps in as soon as the evidence is clear.", stat)
+        else:
+            banner("good", "shield", "Everything is working",
+                   "All agents are answering correctly. To see the doctor at work, start a failure from the sidebar.",
+                   stat)
 
 
 status_banner()
@@ -227,14 +228,16 @@ status_banner()
 # ---------------------------------------------------------- getting started (until the first incident)
 @st.fragment(run_every="2s")
 def getting_started() -> None:
-    # Refreshes on its own, so the steps go away as soon as the first incident opens.
+    # Refreshes on its own, so the steps go away as soon as the first incident opens. They are drawn into a slot:
+    # when a refresh just draws nothing, the browser can keep showing the old steps for several seconds.
+    slot = st.empty()
     if data.incidents(1):
         return
     steps = [("Choose a failure", "In the sidebar, pick a problem to cause on purpose."),
              ("Click Start", "The doctor notices it, finds the cause and starts fixing it by itself."),
              ("Approve if asked", "Risky fixes wait for you. A yellow box with <b>Approve</b> appears at the top."),
              ("Read the report", "When it is fixed, open <b>Reports</b>. It is in English and Arabic.")]
-    st.markdown("<div class='guide'>" + "".join(
+    slot.markdown("<div class='guide'>" + "".join(
         f"<div class='g'><div class='n'>{i}</div><div><div class='gt'>{title}</div><div class='gd'>{text}</div>"
         "</div></div>" for i, (title, text) in enumerate(steps, 1)) + "</div>", unsafe_allow_html=True)
 
@@ -260,27 +263,26 @@ def ago(seconds: float) -> str:
 
 
 def rounds_box() -> str:
-    # When the doctor last tested every agent, how they did, and a countdown to the next round.
+    # When the agents were last tested, how they did, and a countdown to the next round.
     r = data.health_rounds()
     if not r["last"]:
         return ("<div class='rounds'><div class='rt'>First test round starting…</div>"
                 "<div class='bar'><div style='width:8%'></div></div></div>")
-    every = get_config()["health"]["interval_s"]
-    done = 100 * (1 - (r["next_in"] or 0) / every)
+    done = 100 * max(0, 1 - r["next_in"] / r["every"])
     ok = r["passed"] == r["total"]
+    upcoming = "paused: hourly token limit reached" if r["paused"] else f"next in {ago(r['next_in'])}"
     return (f"<div class='rounds'><div class='rt'><span>{svg('check' if ok else 'alert', 14, '#4ade80' if ok else '#fbbf24')}"
             f" Last test round <b>{ago(time.time() - r['last'])} ago</b> · {r['passed']}/{r['total']} agents passed</span>"
-            f"<span class='nx'>next in {ago(r['next_in'] or 0)}</span></div>"
+            f"<span class='nx'>{upcoming}</span></div>"
             f"<div class='bar'><div style='width:{done:.0f}%'></div></div></div>")
 
 
 @st.fragment(run_every="1s")
 def doctor_panel() -> None:
-    incs = data.incidents(1)
+    inc = data.current_incident()
     head = ("<div class='doc-head'><div class='av'>" + svg("stethoscope", 20) + "</div><div><div class='nm'>"
             "The doctor</div><div class='rl'>{sub}</div></div>{pill}</div>")
-    quiet = not incs or (incs[0]["status"] != "open" and time.time() - (incs[0]["resolved_at"] or 0) > 600)
-    if quiet:
+    if inc is None:
         st.markdown(
             "<div class='card'>" + head.format(sub="Making rounds", pill="<span class='pill green'>All quiet</span>")
             + rounds_box() + "<div class='watch'>"
@@ -292,7 +294,6 @@ def doctor_panel() -> None:
             f"<div class='row'><span class='i'>{svg('file', 15, '#a78bfa')}</span>Writes a report in English and "
             "Arabic</div></div></div>", unsafe_allow_html=True)
         return
-    inc = incs[0]
     info = data.doctor_steps(inc["id"])
     status_pill = {"open": "<span class='pill blue'>Working on it</span>",
                    "resolved": "<span class='pill green'>Fixed</span>",
@@ -304,11 +305,13 @@ def doctor_panel() -> None:
         if s["key"] == "TREAT" and info["waiting_approval"]:
             cls, label = "wait", "Fix it · waiting for your OK"
         if s["key"] == "VERIFY" and info["escalated"]:
-            label = "Handed to a person"
+            cls, label = "wait", "Handed to a person"
         at = f"{s['at']:.0f}s" if s["at"] is not None else ""
         rows.append(f"<div class='step {cls}'><div class='dot'></div>{esc(label)}<span class='t'>{at}</span></div>")
     if inc["status"] == "resolved":
         now = "Done. Every agent passed its test questions again."
+    elif info["escalated"]:
+        now = f"Waiting for a person. {names.handover(data.handover_reason(inc['id']))}"
     elif info["waiting_approval"]:
         now = "Waiting for you: approve or reject the fix in the yellow box at the top."
     else:
@@ -327,25 +330,35 @@ with doctor_col:
 
 
 # ---------------------------------------------------------- Overview tab
+def compact(n: float) -> str:
+    # 1284 -> 1,284   12900 -> 12.9K   4200000 -> 4.2M
+    if n < 10_000:
+        return f"{n:,.0f}"
+    return f"{n / 1000:.1f}K" if n < 999_950 else f"{n / 1_000_000:.1f}M"
+
+
 def kpi_strip(cards: list[dict], incs: list[dict], trend: dict) -> None:
     latest = incs[0] if incs else None
-    healthy = sum(c["status"] == "green" for c in cards)
+    count = Counter(c["status"] for c in cards)
+    rest = " · ".join(f"{count[s]} {word}" for s, word in (("red", "failing"), ("yellow", "recovering")) if count[s])
     per_min = 60 / trend["bucket_s"]
     tasks = [round(x * per_min) for x in trend["tasks"]]
+    tokens = [round(x * per_min) for x in trend["tokens"]]
     lat = [x for x in trend["latency"] if x is not None]
     kpis = [
-        ("Agents healthy", f"{healthy}/{len(cards)}", "answering correctly", "shield", "#2dd4bf", None),
+        ("Agents healthy", f"{count['green']}/{len(cards)}", rest or "answering correctly", "shield", "#2dd4bf", None),
         ("Tasks / min", f"{tasks[-2] if len(tasks) > 1 else 0}", "last 15 minutes", "zap", "#2dd4bf", tasks),
+        ("AI tokens / min", compact(tokens[-2]) if len(tokens) > 1 else "0", "last 15 minutes", "cpu", "#2dd4bf", tokens),
         ("Response time", f"{lat[-1] / 1000:.1f}s" if lat else "–", "average AI answer", "clock", "#2dd4bf",
          trend["latency"]),
         ("Time to notice", f"{latest['detect_s']}s" if latest and latest["detect_s"] is not None else "–",
          "latest problem", "search", "#2dd4bf", [i["detect_s"] for i in reversed(incs)]),
         ("Time to fix", f"{latest['recover_s']}s" if latest and latest["recover_s"] else "–",
-         "latest problem, until checked", "wrench", "#2dd4bf", [i["recover_s"] for i in reversed(incs)]),
+         "latest, until checked", "wrench", "#2dd4bf", [i["recover_s"] for i in reversed(incs)]),
     ]
     out = []
-    for n, (label, value, hint, icon, color, series) in enumerate(kpis):
-        if n >= 3:
+    for label, value, hint, icon, color, series in kpis:
+        if label.startswith("Time to"):  # one bar per incident; the others are lines over time
             chart = f"<div class='spark'>{bars(series, color, label=label + ' in seconds')}</div>" if series else ""
         else:
             chart = f"<div class='spark'>{sparkline(series, color, label=label + ' over the last 15 minutes')}</div>" if series else ""
@@ -401,6 +414,33 @@ def systems_row() -> None:
     st.markdown("<div class='systems'>" + "".join(out) + "</div>", unsafe_allow_html=True)
 
 
+def token_split() -> None:
+    use = data.token_use()
+    total = use["total"]
+    if not total:
+        st.markdown("<p class='empty'>No AI calls in the last hour.</p>", unsafe_allow_html=True)
+        return
+    limit = f"of the {compact(use['limit'])} limit" if use["limit"] else "tokens"
+    if use["over_limit"]:
+        limit += (f" · {svg('alert', 13, '#fbbf24')} limit reached: the simulated traffic and the regular test "
+                  "questions are paused, the doctor keeps working")
+    used = [g for g in use["groups"] if g["tokens"]]
+    split = "".join(f"<i style='flex:{g['tokens']} 1 0;background:var(--{g['key']})' "
+                    f"title='{esc(g['name'])}: {g['tokens']:,} tokens ({g['tokens'] / total:.0%})'></i>" for g in used)
+    spoken = ", ".join(f"{g['name']} {g['tokens'] / total:.0%}" for g in used)
+    def detail(parts: dict) -> str:
+        # A single part has the same number as its group, so it needs no number of its own.
+        return next(iter(parts)) if len(parts) == 1 else " · ".join(f"{text} {compact(n)}" for text, n in parts.items())
+    rows = "".join(
+        f"<div class='part'><span class='sw' style='background:var(--{g['key']})'></span><span class='nm'>{esc(g['name'])}"
+        f"</span><span class='dt'>{esc(detail(g['parts']))}</span>"
+        f"<span class='nr'>{compact(g['tokens'])}</span><span class='nr'>{g['tokens'] / total:.0%}</span></div>"
+        for g in use["groups"])
+    st.markdown(f"<div class='card use'><div class='head'><b>{compact(total)}</b> {limit}</div>"
+                f"<div class='split' role='img' aria-label='{esc(spoken)}'>{split}</div>{rows}</div>",
+                unsafe_allow_html=True)
+
+
 @st.fragment(run_every="2s")
 def overview_tab() -> None:
     cards = cards_now()
@@ -410,10 +450,12 @@ def overview_tab() -> None:
     agent_cards(cards, trend)
     st.markdown(section("Systems the agents use"), unsafe_allow_html=True)
     systems_row()
+    st.markdown(section("Where the AI tokens go", "in the last hour"), unsafe_allow_html=True)
+    token_split()
 
 
 # ---------------------------------------------------------- How the doctor decided tab
-def timeline_bar(incident_id: int) -> None:
+def timeline_bar(incident_id: int, tokens: int | None) -> None:
     points = data.timeline(incident_id)
     for p in points:
         if p["label"].startswith("First fix: "):
@@ -428,7 +470,8 @@ def timeline_bar(incident_id: int) -> None:
         (f"<div class='m low' style='left:{4 + 92 * p['t'] / span:.1f}%'><div class='d' "
          f"style='background:{TL_COLOR[p['kind']]}'></div><div class='lb'>{esc(p['label'])} · {p['t']:.0f}s</div></div>")
         for i, p in enumerate(points))
-    st.markdown(f"<div class='card' style='margin-bottom:14px'><div class='cap'>INCIDENT #{incident_id} TIMELINE"
+    spent = f" · THE DOCTOR USED {tokens:,} AI TOKENS" if tokens is not None else ""
+    st.markdown(f"<div class='card' style='margin-bottom:14px'><div class='cap'>INCIDENT #{incident_id} TIMELINE{spent}"
                 f"</div><div class='tl'><div class='bar'></div><div class='fill' style='width:{4 + 92 * end / span:.1f}%'>"
                 f"</div>{marks}</div></div>", unsafe_allow_html=True)
 
@@ -465,7 +508,7 @@ def reasoning_tab() -> None:
                 "and how sure the doctor is. It only acts on causes it is at least "
                 f"{get_config()['doctor']['confidence_threshold']:.0%} sure of.</p>", unsafe_allow_html=True)
     if incs:
-        timeline_bar(incs[0]["id"])
+        timeline_bar(incs[0]["id"], incs[0]["tokens"])
     hypothesis_cards(incs[0]["id"] if incs else None)
 
 

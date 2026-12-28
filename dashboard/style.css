@@ -21,6 +21,8 @@
 [data-testid="stHeader"] { background: transparent !important; }
 [data-testid="stDecoration"], [data-testid="stStatusWidget"] { display: none !important; }
 .block-container { padding-top: 1.6rem !important; max-width: 1720px; }
+/* An empty slot (st.empty) takes no space, not even the gap around it. */
+[data-testid="stLayoutWrapper"]:has(> [data-testid="stVerticalBlock"] > :only-child > [data-testid="stEmpty"]) { display: none; }
 .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp li, .stApp label, .stApp td, .stApp th,
 .stApp button, .stApp input { font-family: var(--sans); }
 
@@ -119,7 +121,7 @@
 .pill.blue { background: var(--info-bg); color: var(--info); border-color: var(--info-line); }
 
 /* ---------- key numbers with small charts */
-.kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
 .kpi { padding: 14px 16px 10px; }
 .kpi .l { color: var(--muted); font-size: .84rem; font-weight: 500; }
 .kpi .v { font-size: 1.8rem; font-weight: 600; color: var(--text); line-height: 1.15; margin-top: 4px;
@@ -153,6 +155,20 @@
 .sys .nm { color: var(--text); font-weight: 600; }
 .sys .ex { color: var(--muted); font-size: .8rem; }
 .sys .pill { flex: none; }
+
+/* ---------- where the AI tokens go: a thin split bar above its figures. The colours are the first three of a
+   palette checked for colour-blind safety on this surface; each group keeps its colour. */
+.use { --tasks: #338ced; --tests: #e76624; --incidents: #00a888; }
+.use .head { display: flex; align-items: baseline; gap: 8px; color: var(--muted); font-size: .88rem; }
+.use .head b { font-size: 1.45rem; font-weight: 600; color: var(--text); }
+.use .split { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; margin: 12px 0 14px; }
+.use .split i { min-width: 3px; }
+.use .part { display: grid; grid-template-columns: 10px 150px minmax(0, 1fr) 84px 46px; align-items: baseline; gap: 12px;
+  padding: 7px 0; border-top: 1px solid var(--line); font-size: .9rem; }
+.use .part .sw { width: 10px; height: 10px; border-radius: 3px; align-self: center; }
+.use .part .nm { color: var(--text); font-weight: 600; }
+.use .part .dt { color: var(--muted); font-size: .84rem; }
+.use .part .nr { color: var(--text-2); font-family: var(--mono); font-size: .84rem; font-variant-numeric: tabular-nums; text-align: right; }
 
 /* ---------- doctor panel */
 .doc-head { display: flex; align-items: center; gap: 10px; }
@@ -285,6 +301,8 @@
   .banner { flex-wrap: wrap; }
   .banner .stat { margin-left: 0; text-align: left; }
   .log .ev { grid-template-columns: 1fr; gap: 3px; }
+  .use .part { grid-template-columns: 10px minmax(0, 1fr) auto 42px; }
+  .use .part .dt { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

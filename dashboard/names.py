@@ -16,6 +16,8 @@ SYMPTOMS = {
     "empty_results_rate": "searches find nothing useful",
     "health_score_drop": "giving wrong answers",
     "upstream_bad_output": "getting bad data from Purchasing",
+    "answers_without_tools": "answering without looking anything up",
+    "service_unhealthy": "a system it uses reports a failure",
 }
 # Short versions that fit on the office drawing.
 SYMPTOMS_SHORT = {
@@ -23,6 +25,7 @@ SYMPTOMS_SHORT = {
     "llm_error_rate": "AI model errors", "run_failure_rate": "tasks failing", "repeated_call_loop": "stuck in a loop",
     "token_spike": "using too much AI", "empty_results_rate": "search finds nothing",
     "health_score_drop": "wrong answers", "upstream_bad_output": "bad data from Purchasing",
+    "answers_without_tools": "making answers up", "service_unhealthy": "system failing",
 }
 CAUSES = {
     "prompt:hr": "a bad update to the HR agent's instructions",
@@ -46,6 +49,16 @@ ACTIONS_SHORT = {
     "switch_model": "switch to the backup model", "kill_run": "stop stuck tasks of",
     "set_step_cap": "limit task length of", "replay_run": "redo failed tasks of",
     "rollback_prompt": "undo instructions update of", "rebuild_index": "rebuild the search index of",
+}
+
+# Why the doctor handed a problem to a person: words in its message -> one plain sentence.
+HANDOVERS = {
+    "was rejected": "The fix was rejected, so the problem is still there.",
+    "was not approved in time": "Nobody approved the fix in time, so the problem is still there.",
+    "no safe automatic fix": "The doctor found the cause, but there is no safe automatic fix for it.",
+    "could not be verified": "The fixes did not bring every agent back to normal.",
+    "internal error": "The doctor ran into an error of its own and stopped.",
+    "was stopped while": "The doctor was switched off while it was working on this.",
 }
 
 TOOLS = {"get_quotes": "price lookup", "get_leave_balance": "leave lookup",
@@ -93,6 +106,11 @@ def fix(text: str) -> str:
     target = target.rstrip(")")
     who = AGENTS.get(target) or SYSTEMS.get(target) or target
     return f"{ACTIONS.get(name, name)} ({who})" if target else ACTIONS.get(name, name)
+
+
+def handover(message: str) -> str:
+    return next((text for words, text in HANDOVERS.items() if words in message),
+                "The evidence was unclear, so the doctor did not guess.")
 
 
 def causes_sentence(causes: list[str]) -> str:

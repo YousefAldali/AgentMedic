@@ -5,11 +5,11 @@ import time
 
 import httpx
 
-from common import db, registry
+from common import db, registry, usage
 from common.config import get_config, service_url
 from doctor.correlator import read_state
 from doctor.detectors import detect
-from doctor.monitor import snapshot
+from doctor.monitor import NOT_JUDGE_CHECK, latest_score, snapshot
 
 WINDOW_S = 60
 
@@ -28,10 +28,16 @@ def open_incident_agents() -> set[str]:
     return agents
 
 
+def fresh_since() -> float:
+    # What happened before the last reset or the last verified recovery says nothing about the agents now.
+    recovered = db.query("SELECT MAX(recovered_at) AS ts FROM incidents")[0]["ts"] or 0
+    return max(db.get_control("doctor.reset_at", 0), recovered)
+
+
 def agent_cards() -> list[dict]:
-    now = time.time()
+    now, fresh = time.time(), fresh_since()
     since = now - WINDOW_S
-    symptoms = detect(snapshot(now - get_config()["doctor"]["window_s"]))
+    symptoms = detect(snapshot(max(now - get_config()["doctor"]["window_s"], fresh), started_since=fresh))
     treating = open_incident_agents()
     deps = registry.dependencies()
     cards = []
@@ -41,11 +47,10 @@ def agent_cards() -> list[dict]:
                        "WHERE kind = 'llm' AND agent = ? AND ts >= ? ORDER BY ts", (agent, since))
         runs = db.query("SELECT status FROM runs WHERE agent = ? AND started_at >= ? AND status != 'running'",
                         (agent, since))
-        health = db.query("SELECT score, ts FROM health_checks WHERE agent = ? ORDER BY id DESC LIMIT 1", (agent,))
         prompt = registry.active_info(agent)
         good = registry.last_known_good(agent)
         mine = [s for s in symptoms if s.agent == agent]
-        score = health[0]["score"] if health else None
+        score = latest_score(agent)
         tool_err = sum(1 for t in tools if t["error"]) / len(tools) if tools else 0.0
         run_err = sum(1 for r in runs if r["status"] != "ok") / len(runs) if runs else 0.0
         degraded = (any(db.get_control(f"fallback.{d}") for d in deps[agent])
@@ -89,14 +94,30 @@ def doctor_feed(limit: int = 30) -> list[dict]:
 
 
 def incidents(limit: int = 20) -> list[dict]:
-    rows = db.query("SELECT id, status, opened_at, first_symptom_at, recovered_at, resolved_at, root_causes "
-                    "FROM incidents ORDER BY id DESC LIMIT ?", (limit,))
+    rows = db.query("SELECT id, status, symptoms, opened_at, first_symptom_at, recovered_at, resolved_at, root_causes, "
+                    "tokens FROM incidents ORDER BY id DESC LIMIT ?", (limit,))
     for r in rows:
         r["root_causes"] = json.loads(r["root_causes"] or "[]")
+        r["agents"] = sorted({s["agent"] for s in json.loads(r.pop("symptoms") or "[]")})
         r["detect_s"] = round(r["opened_at"] - r["first_symptom_at"], 1) if r["first_symptom_at"] else None
         r["recover_s"] = (round(r["recovered_at"] - r["first_symptom_at"], 1)
                           if r["recovered_at"] and r["first_symptom_at"] else None)
     return rows
+
+
+def current_incident() -> dict | None:
+    # The incident the page is about: the latest one, until 10 minutes after it closed. A problem that was
+    # handed to a person stays longer, until its agents work again. Resetting everything ends both.
+    latest = next(iter(incidents(1)), None)
+    if latest is None or latest["status"] == "open":
+        return latest
+    closed = latest["resolved_at"] or 0
+    if db.get_control("doctor.reset_at", 0) > closed:
+        return None
+    if time.time() - closed < 600 or (latest["status"] == "escalated" and any(
+            c["status"] != "green" for c in agent_cards() if c["agent"] in latest["agents"])):
+        return latest
+    return None
 
 
 def incident(incident_id: int) -> dict | None:
@@ -177,8 +198,16 @@ def _doctor_target(message: str, candidates: list[str]) -> str | None:
     return min(hits)[1] if hits else None
 
 
-def cooldown_s() -> float:
-    return get_config()["doctor"]["escalation_cooldown_s"]
+def quiet_left() -> int:
+    # Seconds until the doctor may open a problem again that it handed to a person.
+    return max(0, int(db.get_control("doctor.quiet_until", 0) - time.time()))
+
+
+def handover_reason(incident_id: int) -> str:
+    # What the doctor said when it handed an incident to a person.
+    rows = db.query("SELECT message FROM doctor_events WHERE incident_id = ? AND stage = 'ESCALATE' ORDER BY id DESC "
+                    "LIMIT 1", (incident_id,))
+    return rows[0]["message"] if rows else ""
 
 
 def _short_symptom(described: str) -> str:
@@ -195,7 +224,7 @@ def office_state() -> dict:
     agents = registry.dependencies()
     cards = {c["agent"]: c for c in agent_cards()}
     started = {r["agent"]: r["n"] for r in db.query(
-        "SELECT agent, COUNT(*) AS n FROM runs WHERE started_at >= ? GROUP BY agent", (now - 3,))}
+        "SELECT agent, COUNT(*) AS n FROM runs WHERE started_at >= ? AND source = 'work' GROUP BY agent", (now - 3,))}
     open_inc = db.query("SELECT id, symptoms FROM incidents WHERE status = 'open' ORDER BY id DESC LIMIT 1")
     events = db.query("SELECT incident_id, stage, message, ts FROM doctor_events ORDER BY id DESC LIMIT 1")
     last = events[0] if events else None
@@ -211,16 +240,16 @@ def office_state() -> dict:
                       target=_doctor_target(last["message"], names) or doctor["target"])
         if last["stage"] in ("VERIFY", "REPORT", "RESTORE") and not open_inc:
             doctor["target"] = None
-    if not open_inc and last and last["stage"] == "ESCALATE" and now - last["ts"] < cooldown_s():
+    left = quiet_left()
+    if not open_inc and last and last["stage"] in ("ESCALATE", "REPORT") and left:
         # Handed to a human: the doctor stays with the agent and waits instead of going home.
         inc = db.query("SELECT symptoms FROM incidents WHERE id = ?", (last["incident_id"],))
         sick = sorted({s["agent"] for s in json.loads(inc[0]["symptoms"] or "[]")}) if inc else []
-        left = int(cooldown_s() - (now - last["ts"]))
         doctor.update(stage="ESCALATE", target=sick[0] if sick else None, working=False,
                       message=f"Handed to a person. Not reopening this problem for {left} s.")
     pending = db.query("SELECT action, target FROM approvals WHERE status = 'pending' ORDER BY id LIMIT 1")
     return {
-        "now": now,
+        "now": now, "recovered_at": db.query("SELECT MAX(recovered_at) AS ts FROM incidents")[0]["ts"],
         "agents": [{"name": a, "status": cards[a]["status"], "health": cards[a]["health"],
                     "symptom": _short_symptom((cards[a]["symptoms"] or [""])[0]), "new_requests": started.get(a, 0),
                     "deps": agents[a]} for a in agents],
@@ -294,8 +323,8 @@ def timeline(incident_id: int) -> list[dict]:
 
 # ---------------------------------------------------------- trends for the small live charts
 def trends(minutes: int = 15, bucket_s: int = 30) -> dict:
-    # Per-bucket numbers for the last few minutes: finished tasks, failed tasks, and the
-    # average AI response time, for the whole fleet and for each agent.
+    # Per-bucket numbers for the last few minutes: finished tasks, failed tasks (test questions are not
+    # tasks), AI tokens, and the average AI response time, for the whole fleet and for each agent.
     now = time.time()
     start = now - minutes * 60
     n = int(minutes * 60 / bucket_s)
@@ -304,10 +333,15 @@ def trends(minutes: int = 15, bucket_s: int = 30) -> dict:
         return min(n - 1, max(0, int((ts - start) / bucket_s)))
 
     tasks, failed = [0] * n, [0] * n
-    for r in db.query("SELECT status, ended_at FROM runs WHERE ended_at >= ? AND status != 'running'", (start,)):
+    for r in db.query("SELECT status, ended_at FROM runs WHERE ended_at >= ? AND status != 'running' "
+                      "AND source = 'work'", (start,)):
         i = idx(r["ended_at"])
         tasks[i] += 1
         failed[i] += r["status"] != "ok"
+    tokens = [0] * n
+    for r in db.query("SELECT ts, tokens_in + tokens_out AS used FROM llm_usage WHERE ts >= ? AND purpose != 'judge'",
+                      (start,)):
+        tokens[idx(r["ts"])] += r["used"]
     lat_sum, lat_n = [0.0] * n, [0] * n
     per_agent: dict[str, list[list[float]]] = {}
     for s in db.query("SELECT agent, latency_ms, ts FROM spans WHERE kind = 'llm' AND ts >= ?", (start,)):
@@ -324,18 +358,31 @@ def trends(minutes: int = 15, bucket_s: int = 30) -> dict:
     # Charts start where the data starts, so a fresh start does not squeeze everything to the right edge.
     first = next((i for i in range(n) if tasks[i] or lat_n[i]), n - 1)
     first = min(first, n - 2)
-    return {"tasks": tasks[first:], "failed": failed[first:], "latency": avg(lat_sum, lat_n)[first:],
+    return {"tasks": tasks[first:], "failed": failed[first:], "tokens": tokens[first:],
+            "latency": avg(lat_sum, lat_n)[first:],
             "agent_latency": {a: avg(v[0], v[1])[first:] for a, v in per_agent.items()}, "bucket_s": bucket_s}
 
 
 def health_rounds() -> dict:
-    # When the doctor last tested the agents with its known-answer questions, how they did,
-    # and when the next round is due.
-    rows = db.query("SELECT agent, score, ts FROM health_checks WHERE details NOT LIKE '%\"source\": \"judge\"%' "
-                    "AND id IN (SELECT MAX(id) FROM health_checks GROUP BY agent)")
-    if not rows:
-        return {"last": None, "next_in": None, "passed": 0, "total": 0}
-    last = max(r["ts"] for r in rows)
-    every = get_config()["health"]["interval_s"]
-    return {"last": last, "next_in": max(0, int(min(r["ts"] for r in rows) + every - time.time())),
-            "passed": sum(r["score"] >= 1.0 for r in rows), "total": len(rows)}
+    # When the agents were last tested with known-answer questions, how they did, and when the next
+    # regular round is due (the gap grows while everyone passes, see run_health_forever).
+    last = db.query(f"SELECT MAX(ts) AS ts FROM health_checks WHERE {NOT_JUDGE_CHECK}")[0]["ts"]
+    if not last:
+        return {"last": None, "next_in": None, "every": None, "passed": 0, "total": 0, "paused": False}
+    scores = [s for s in map(latest_score, registry.dependencies()) if s is not None]
+    plan = db.get_control("health.round") or {}
+    every = plan.get("every") or get_config()["health"]["interval_s"]
+    return {"last": last, "next_in": max(0, int(plan.get("next", last + every) - time.time())), "every": every,
+            "passed": sum(s >= 1.0 for s in scores), "total": len(scores), "paused": usage.over_limit()}
+
+
+# ---------------------------------------------------------- AI tokens
+def token_use() -> dict:
+    # Where the AI tokens of the last hour went.
+    rows = usage.by_purpose(time.time() - 3600)
+    groups = []
+    for key, name in usage.GROUPS.items():
+        parts = {usage.details(r["purpose"])[1]: r["total"] for r in rows if usage.details(r["purpose"])[0] == key}
+        groups.append({"key": key, "name": name, "tokens": sum(parts.values()), "parts": parts})
+    return {"groups": groups, "total": sum(g["tokens"] for g in groups),
+            "limit": get_config()["llm"].get("max_tokens_per_hour"), "over_limit": usage.over_limit()}

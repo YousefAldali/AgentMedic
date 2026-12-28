@@ -53,18 +53,18 @@ if (LOGO) { logoImg = new Image(); logoImg.src = LOGO; }
 
 let state = null, online = false;
 const doc = { x: HOME[0], y: HOME[1], path: [], target: "home" };
-let envelopes = [], rings = [], sparks = [], lastKey = "";
+let envelopes = [], rings = [], sparks = [], lastRecovery = null;
 
 async function poll() {
   try {
     const r = await fetch(API + "/office", { cache: "no-store" });
     const s = await r.json();
     for (const a of s.agents) if (a.new_requests && Math.random() < 0.12 && envelopes.length < 6) spawnEnvelope(a.name);
-    const key = s.doctor.stage + s.doctor.message;
-    if (key !== lastKey && s.doctor.stage === "VERIFY" && s.doctor.message.startsWith("recovered")) {
+    // A green ring around every agent the moment a fix is confirmed (not for old ones when the page opens).
+    if (s.recovered_at && s.recovered_at !== lastRecovery && s.now - s.recovered_at < 5) {
       for (const a of s.agents) rings.push({ x: DESKS[a.name][0], y: DESKS[a.name][1], t: 0 });
     }
-    lastKey = key;
+    lastRecovery = s.recovered_at;
     state = s; online = true;
     planDoctor();
   } catch (e) { online = false; }
@@ -320,10 +320,13 @@ function drawDesks(t) {
     text(AGENT[a.name][0], x + 30, y - 26, 14, C.text, 800);
     text(AGENT[a.name][1], x + 30, y - 7, 10, C.dim, 500);
     ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x + 76, y - 48, 5, 0, Math.PI * 2); ctx.fill();
-    const h = a.health == null ? 1 : a.health;
     ctx.fillStyle = "rgba(148,163,184,0.18)"; rr(x - 70, y + 46, 140, 6, 3); ctx.fill();
-    glow(col, 6); ctx.fillStyle = col; rr(x - 70, y + 46, Math.max(5, 140 * h), 6, 3); ctx.fill(); noGlow();
-    text(`HEALTH ${(h * 100).toFixed(0)}%`, x + 30, y + 12, 9, col, 700);
+    if (a.health == null) {
+      text("NOT TESTED YET", x + 30, y + 12, 9, C.dim, 700);
+    } else {
+      glow(col, 6); ctx.fillStyle = col; rr(x - 70, y + 46, Math.max(5, 140 * a.health), 6, 3); ctx.fill(); noGlow();
+      text(`HEALTH ${(a.health * 100).toFixed(0)}%`, x + 30, y + 12, 9, col, 700);
+    }
     if (a.symptom) {
       // A short plain name for the problem, e.g. "stuck in a loop".
       const m = a.symptom;
@@ -371,10 +374,11 @@ function drawDoctor(t, dt) {
   const warn = state && state.pending_approval;
   ctx.fillStyle = warn ? "rgba(245,158,11,0.18)" : "rgba(15,23,42,0.92)";
   ctx.strokeStyle = warn ? C.yellow : "rgba(56,189,248,0.6)"; ctx.lineWidth = 1.2;
-  rr(doc.x - w / 2, doc.y - 60, w, 26, 13); ctx.fill(); ctx.stroke();
-  glow(dotColor, 8); ctx.fillStyle = dotColor; ctx.beginPath(); ctx.arc(doc.x - w / 2 + 14, doc.y - 47, 4.5, 0, Math.PI * 2);
+  const x = Math.max(w / 2 + 6, Math.min(W - w / 2 - 6, doc.x));  // a long label must not run off the edge
+  rr(x - w / 2, doc.y - 60, w, 26, 13); ctx.fill(); ctx.stroke();
+  glow(dotColor, 8); ctx.fillStyle = dotColor; ctx.beginPath(); ctx.arc(x - w / 2 + 14, doc.y - 47, 4.5, 0, Math.PI * 2);
   ctx.fill(); noGlow();
-  text(label, doc.x + 9, doc.y - 47, 11, warn ? "#fde68a" : "#bae6fd", 700);
+  text(label, x + 9, doc.y - 47, 11, warn ? "#fde68a" : "#bae6fd", 700);
 }
 
 function drawEffects(dt) {
